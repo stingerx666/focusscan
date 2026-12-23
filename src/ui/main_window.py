@@ -8,7 +8,6 @@ from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QCloseEvent, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
-    QLabel,
     QLineEdit,
     QMainWindow,
     QStatusBar,
@@ -22,6 +21,7 @@ from models import DtcRecord, EventSource, SessionEvent, SessionMeta, TelemetryS
 from obd.ecus import DetectedEcuProfile
 from obd.scheduler import SchedulerMetrics
 from storage.parquet_export import ParquetExportResult
+from ui.analysis_view import AnalysisView
 from ui.controls import ControlsBar
 from ui.gamepad import GamepadListener
 from ui.telemetry_view import TelemetryView
@@ -90,22 +90,18 @@ class MainWindow(QMainWindow):
         live_layout.addWidget(self.telemetry_view, stretch=1)
         self.tabs.addTab(live_page, "Telemetría en Vivo")
 
-        # Tab 2: Post-drive Analysis (completed in Milestone 4)
-        self.analysis_placeholder = QWidget()
-        an_layout = QVBoxLayout(self.analysis_placeholder)
-        an_label = QLabel(
-            "Vista de Análisis Post-Recorrido (Patinamiento 3.ª / Pérdida 4.ª)\n\n"
-            f"Sesiones SQLite WAL: {self.db_path}\n"
-            f"Exportaciones Apache Parquet: {self.exports_dir}\n\n"
-            "Se habilitará en el Hito 4."
+        # Tab 2: Post-drive Analysis (SQLite WAL & Parquet)
+        self.analysis_view = AnalysisView(
+            config=config,
+            db_path=self.db_path,
+            exports_dir=self.exports_dir,
         )
-        an_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        an_layout.addWidget(an_label)
-        self.tabs.addTab(self.analysis_placeholder, "Análisis Post-Recorrido")
+        self.tabs.addTab(self.analysis_view, "Análisis Post-Recorrido")
 
         # Status bar
         self.status_bar = QStatusBar()
         self.setStatusBar(self.status_bar)
+        self.analysis_view.status_message.connect(self.status_bar.showMessage)
         self.status_bar.showMessage(f"Listo · {config.vehicle.name} · SQLite WAL: {self.db_path}")
 
         # Spacebar global shortcut for hands-free MARCAR FALLA + SNAPSHOT DTC
@@ -188,9 +184,10 @@ class MainWindow(QMainWindow):
         self.controls.set_export_enabled(True)
         if end_dtcs:
             self.telemetry_view.add_dtc_records("session_end", end_dtcs)
+        self.analysis_view.refresh_sessions()
         self.status_bar.showMessage(
             f"Sesión {session_id[:8]} guardada en SQLite WAL ({len(end_dtcs)} DTCs al cierre). "
-            "Lista para exportar a Apache Parquet."
+            "Lista para analizar o exportar a Apache Parquet."
         )
 
     def _on_samples_batch(
@@ -280,6 +277,7 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event: QCloseEvent) -> None:
         if self.gamepad is not None:
             self.gamepad.stop()
+        self.analysis_view.shutdown()
         if self._export_worker is not None and self._export_worker.isRunning():
             self._export_worker.wait(3000)
         self.worker.shutdown()

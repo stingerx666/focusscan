@@ -1,31 +1,40 @@
 # FocusScan — Diagnóstico y Telemetría 4F27E (Ford Focus Mk2.5 2010)
 
-Aplicación de escritorio open source y offline para Linux (**Ubuntu** y **SteamOS / Steam Deck `1280x800`**) orientada al diagnóstico en tiempo real de la transmisión automática **4F27E** mediante adaptadores OBD2 Bluetooth (ELM327 v1.5 / STN / Vgate vLinker).
+Aplicación de escritorio open source y 100% offline para Linux (**Ubuntu** y **SteamOS / Steam Deck `1280x800`**) orientada al diagnóstico en tiempo real y análisis post-recorrido de la transmisión automática **4F27E** mediante adaptadores OBD2 Bluetooth (ELM327 v1.5 / STN / Vgate vLinker).
 
-## Características principales (en desarrollo por hitos)
+## Características implementadas (Hitos 1–4 completos)
 
 - **Entorno en espacio de usuario (`uv`):** sin `sudo` ni modificaciones al sistema raíz inmutable de SteamOS.
 - **Transporte Bluetooth desacoplado (`src/transport`):** BLE (`bleak`), Bluetooth Clásico SPP/RFCOMM (`socket.AF_BLUETOOTH` y `/dev/rfcomm*`) y simulador determinista `MockElm327Transport` con escenario de patinamiento en 3.ª y pérdida de 4.ª (`P0733`/`P0734`/`P0750`).
-- **Catálogo configurable (`config/pids_focus_4f27e.toml`):** PIDs estándar (`010C`, `010D`, `0111`, `0104`, `0105`), DIDs Ford (`2211B3`, `221674` con fallback `221E1C`) y DIDs extendidos (`TSS`, `OSS`, `EPC`, `SSA`–`SSE`).
+- **Motor OBD2 / UDS Ford HS-CAN (`src/obd`):** `ATSP6`, ensamblador ISO-TP multi-frame, autodetección TCM (`7E1`) vs PCM (`7E0`), fallback automático TFT (`221674 -> 221E1C`), planificador de sondeo por prioridad con caché `ATSH` e interrupción atómica de DTCs (Modo `03`, `07` y UDS `19 02 FF`).
 - **Persistencia segura ante cortes de energía (`src/storage`):** SQLite en modo **WAL** (`journal_mode=WAL`, `synchronous=NORMAL`) con batching en hilo dedicado, flush inmediato en eventos/DTCs y exportación a **Apache Parquet** (`pyarrow`). **Sin CSV.**
+- **Interfaz PySide6 + `pyqtgraph` (`src/ui`):** modo oscuro de alto contraste optimizado para pantalla táctil `1280x800` y escritorio, botón gigante **"MARCAR FALLA + SNAPSHOT DTC"** (táctil, `Espacio` y gamepad Linux `/dev/input/js*`), KPIs grandes y gráficas en tiempo real no bloqueantes.
+- **Análisis post-recorrido (`src/analysis` + `AnalysisView`):** carga sesiones desde SQLite WAL o Apache Parquet, dibuja bandas nominales `RPM/VSS` de la 4F27E, detecta automáticamente patinamiento en 3.ª y pérdida/rechazo de 4.ª correlacionados con TFT y DTCs, centra las gráficas en ±15 s al hacer clic y exporta reportes JSON/Markdown + ventanas de falla en Parquet.
 
-## Instalación y pruebas locales (Ubuntu / Steam Deck)
+## Instalación y ejecución (Ubuntu / Steam Deck)
 
-Requiere Python 3.11+ y [`uv`](https://docs.astral.sh/uv/) instalados en espacio de usuario:
+Requiere Python 3.11+ y [`uv`](https://docs.astral.sh/uv/) en espacio de usuario:
 
 ```bash
 git clone https://github.com/stingerx666/focusscan.git
 cd focusscan
 uv sync --all-extras
-uv run pytest -v
 ```
 
-### Linting y CLI de prueba
+### Lanzar la aplicación
 ```bash
-uv run ruff check src tests
-uv run focusscan --mock --scenario slip_3_loss_4
+# Modo normal (GUI)
+uv run focusscan
+
+# Modo simulación 4F27E en Steam Deck (1280x800) sin adaptador físico
+uv run focusscan --mock --scenario slip_3_loss_4 --steamdeck
 ```
 
-## Seguimiento del proyecto
+### Pruebas automatizadas y calidad
+```bash
+QT_QPA_PLATFORM=offscreen uv run pytest -v
+uv run ruff check src tests
+uv run ruff format --check src tests
+```
 
-Consulta [ROADMAP.md](ROADMAP.md) para el estado por hitos y [AGENTS.md](AGENTS.md) para convenciones y restricciones técnicas.
+Consulta [ROADMAP.md](ROADMAP.md) y [AGENTS.md](AGENTS.md) para la arquitectura detallada y las convenciones del proyecto.

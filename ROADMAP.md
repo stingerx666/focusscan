@@ -95,21 +95,21 @@ Seguimiento por hitos verificables del proyecto **FocusScan**. Cada hito solo se
 **Objetivo:** Permitir revisar recorridos grabados (SQLite o Parquet) directamente en la aplicación para diagnosticar con evidencia cuantitativa el patinamiento en 3.ª, la pérdida de 4.ª y su correlación térmica y de DTCs.
 
 ### Entregables
-- [ ] Implementar `src/analysis/ratios.py`:
-  - [ ] Modelo de relaciones esperadas `RPM/VSS` por marcha de la **4F27E** (1.ª `2.816`, 2.ª `1.498`, 3.ª `1.000`, 4.ª `0.726` con calibración configurable por relación final/neumático del Focus Mk2.5).
-  - [ ] Algoritmo de detección de anomalías:
+- [x] Implementar `src/analysis/ratios.py`:
+  - [x] Modelo de relaciones esperadas `RPM/VSS` por marcha de la **4F27E** (1.ª `2.816`, 2.ª `1.498`, 3.ª `1.000`, 4.ª `0.726` con calibración configurable por relación final/neumático del Focus Mk2.5).
+  - [x] Algoritmo de detección de anomalías:
     - **Patinamiento en 3.ª:** `gear_cmd == 3`, vehículo en movimiento bajo aceleración, desviación positiva sostenida de `RPM/VSS` sobre banda nominal o aumento de RPM sin aumento proporcional de VSS.
     - **Pérdida / rechazo de 4.ª:** `gear_cmd == 4` con `RPM/VSS` retenido en banda de 3.ª (o superior), o caída anómala 4→3 en crucero estable.
     - **Correlación diagnóstica:** asociar cada anomalía con temperatura TFT, carga/TPS, eventos manuales del conductor y snapshots DTC cercanos en el tiempo.
-- [ ] Implementar `src/analysis/report.py`: generación de resumen diagnóstico estructurado (JSON/Markdown) y exportación de ventanas de falla en Parquet (prohibido CSV).
-- [ ] Implementar `src/ui/analysis_view.py`:
-  - [ ] Selector de sesiones grabadas (SQLite o Parquet) con metadatos (fecha, duración, Hz medios, TFT máx., # eventos, # DTCs).
-  - [ ] Gráficas `pyqtgraph` navegables (zoom/pan sincronizado en eje X) con:
+- [x] Implementar `src/analysis/report.py`: generación de resumen diagnóstico estructurado (JSON/Markdown) y exportación de ventanas de falla en Parquet (prohibido CSV).
+- [x] Implementar `src/ui/analysis_view.py`:
+  - [x] Selector de sesiones grabadas (SQLite o Parquet) con metadatos (fecha, duración, Hz medios, TFT máx., # eventos, # DTCs).
+  - [x] Gráficas `pyqtgraph` navegables (zoom/pan sincronizado en eje X) con:
     - Bandas sombreadas de relación esperada por marcha.
     - Marcadores interactivos de eventos manuales, snapshots DTC y anomalías detectadas automáticamente.
-  - [ ] Lista clicable de eventos/anomalías que centra las gráficas en el instante exacto (±15 s) para inspección fina del fallo 3.ª/4.ª.
+  - [x] Lista clicable de eventos/anomalías que centra las gráficas en el instante exacto (±15 s) para inspección fina del fallo 3.ª/4.ª.
 
 ### Criterio de validación (Hito 4)
-- [ ] Pruebas unitarias del detector de patinamiento en 3.ª y pérdida de 4.ª (casos positivos con el escenario simulado y casos negativos sin falsos positivos en conducción normal y cambios normales 1→2→3→4).
-- [ ] Pruebas de integración + `pytest-qt`: cargar sesión grabada por el simulador (SQLite y Parquet), detectar el episodio 3.ª/4.ª, verificar correlación con TFT y DTCs, y renderizar la vista de análisis en `1280x800`.
-- [ ] `QT_QPA_PLATFORM=offscreen uv run pytest` y `uv run ruff check src tests` en verde.
+- [x] Pruebas unitarias del detector de patinamiento en 3.ª y pérdida de 4.ª (casos positivos con el escenario simulado y casos negativos sin falsos positivos en conducción normal y cambios normales 1→2→3→4).
+- [x] Pruebas de integración + `pytest-qt`: cargar sesión grabada por el simulador (SQLite y Parquet), detectar el episodio 3.ª/4.ª, verificar correlación con TFT y DTCs, y renderizar la vista de análisis en `1280x800`.
+- [x] `QT_QPA_PLATFORM=offscreen uv run pytest` y `uv run ruff check src tests` en verde.
