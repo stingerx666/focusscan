@@ -1,0 +1,24 @@
+# Python & uv
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Local telemetry databases & exports (never commit vehicle logs)
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+*.parquet
+
+# OS & editors
+.DS_Store
+.vscode/
+.idea/

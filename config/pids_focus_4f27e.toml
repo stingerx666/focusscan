@@ -1,0 +1,227 @@
+# Configuración de PIDs OBD2 y DIDs Ford HS-CAN para Ford Focus Europa Mk2.5 (2010) - 4F27E
+# Todos los valores y factores de escala son editables sin recompilar la aplicación.
+
+[vehicle]
+name = "Ford Focus Europa Mk2.5 (2010) 4F27E"
+protocol = "ATSP6"
+pcm_tx = "7E0"
+pcm_rx = "7E8"
+tcm_tx = "7E1"
+tcm_rx = "7E9"
+functional_tx = "7DF"
+tire_circumference_m = 1.985
+final_drive_ratio = 4.06
+min_vss_for_ratio_kmh = 5.0
+
+[vehicle.gear_ratios]
+1 = 2.816
+2 = 1.498
+3 = 1.000
+4 = 0.726
+
+[calibration.tft]
+# Unidad de salida deseada para la telemetría interna y UI ("C" o "F").
+output_unit = "C"
+primary_signal = "tft_primary"
+fallback_signal = "tft_fallback"
+plausible_min_c = -40.0
+plausible_max_c = 160.0
+# Calibración fina aplicable sobre la lectura en °C (temp_cal = temp_c * scale + offset_c)
+scale = 1.0
+offset_c = 0.0
+
+[polling_profiles.diag_3_4_max_hz]
+label = "Diagnóstico 3.ª/4.ª (Máx. Hz)"
+description = "Minimiza tráfico CAN para maximizar frecuencia en RPM, VSS, TPS, Carga y Marcha."
+high_priority = ["rpm", "vss", "tps", "load", "gear_cmd"]
+low_priority = ["tft_primary", "ect"]
+low_priority_interval_s = 3.0
+
+[polling_profiles.full_4f27e]
+label = "Completo 4F27E (con DIDs extendidos)"
+description = "Incluye TSS, OSS, presión EPC y estado de solenoides SSA-SSE."
+high_priority = ["rpm", "vss", "tps", "load", "gear_cmd", "tss", "oss", "epc", "solenoids"]
+low_priority = ["tft_primary", "ect"]
+low_priority_interval_s = 3.0
+
+[polling_profiles.basic_obd2]
+label = "OBD2 Básico (solo PCM)"
+description = "Perfil de respaldo usando únicamente PIDs estándar SAE J1979."
+high_priority = ["rpm", "vss", "tps", "load"]
+low_priority = ["ect"]
+low_priority_interval_s = 4.0
+
+# ---------------------------------------------------------------------------
+# PIDs estándar OBD2 (SAE J1979)
+# ---------------------------------------------------------------------------
+
+[signals.rpm]
+name = "Velocidad de motor (RPM)"
+command = "010C"
+response_prefix = "410C"
+ecu = "pcm"
+priority = "high"
+data_bytes = 2
+signed = false
+scale = 0.25
+offset = 0.0
+unit = "rpm"
+optional = false
+
+[signals.vss]
+name = "Velocidad del vehículo (VSS)"
+command = "010D"
+response_prefix = "410D"
+ecu = "pcm"
+priority = "high"
+data_bytes = 1
+signed = false
+scale = 1.0
+offset = 0.0
+unit = "km/h"
+optional = false
+
+[signals.tps]
+name = "Posición de mariposa (TPS)"
+command = "0111"
+response_prefix = "4111"
+ecu = "pcm"
+priority = "high"
+data_bytes = 1
+signed = false
+scale = 0.39215686274509803
+offset = 0.0
+unit = "%"
+optional = false
+
+[signals.load]
+name = "Carga calculada del motor"
+command = "0104"
+response_prefix = "4104"
+ecu = "pcm"
+priority = "high"
+data_bytes = 1
+signed = false
+scale = 0.39215686274509803
+offset = 0.0
+unit = "%"
+optional = false
+
+[signals.ect]
+name = "Temperatura de refrigerante (ECT)"
+command = "0105"
+response_prefix = "4105"
+ecu = "pcm"
+priority = "low"
+data_bytes = 1
+signed = false
+scale = 1.0
+offset = -40.0
+unit = "C"
+optional = false
+
+# ---------------------------------------------------------------------------
+# DIDs Ford Modo 22 para transmisión 4F27E (TCM 7E1 o PCM 7E0 autodetectado)
+# ---------------------------------------------------------------------------
+
+[signals.gear_cmd]
+name = "Marcha comandada 4F27E"
+command = "2211B3"
+response_prefix = "6211B3"
+ecu = "trans"
+priority = "high"
+data_bytes = 1
+signed = false
+# En estrategias Ford 4F27E, 2211B3 suele codificar marcha como valor * 2 (2=1a, 4=2a, 6=3a, 8=4a).
+# Cambiar a 1.0 si tu calibración PCM/TCM reporta 1..4 directo.
+scale = 0.5
+offset = 0.0
+unit = "gear"
+optional = false
+
+[signals.tft_primary]
+name = "Temperatura fluido transmisión (TFT 221674)"
+command = "221674"
+response_prefix = "621674"
+ecu = "trans"
+priority = "low"
+data_bytes = 2
+signed = true
+# Ford 221674: frecuentemente en 1/8 °F (raw / 8.0 en °F -> convertir a °C).
+raw_unit = "F"
+scale = 0.125
+offset = 0.0
+unit = "C"
+optional = false
+
+[signals.tft_fallback]
+name = "Temperatura fluido transmisión fallback (TFT 221E1C)"
+command = "221E1C"
+response_prefix = "621E1C"
+ecu = "trans"
+priority = "low"
+data_bytes = 2
+signed = true
+# Ford 221E1C: frecuentemente en 1/16 °C (raw / 16.0 en °C).
+raw_unit = "C"
+scale = 0.0625
+offset = 0.0
+unit = "C"
+optional = true
+
+# ---------------------------------------------------------------------------
+# DIDs extendidos configurables 4F27E (opcionales por perfil)
+# ---------------------------------------------------------------------------
+
+[signals.tss]
+name = "Velocidad eje de turbina (TSS)"
+command = "2211BD"
+response_prefix = "6211BD"
+ecu = "trans"
+priority = "high"
+data_bytes = 2
+signed = false
+scale = 0.25
+offset = 0.0
+unit = "rpm"
+optional = true
+
+[signals.oss]
+name = "Velocidad eje de salida (OSS)"
+command = "2211B5"
+response_prefix = "6211B5"
+ecu = "trans"
+priority = "high"
+data_bytes = 2
+signed = false
+scale = 0.25
+offset = 0.0
+unit = "rpm"
+optional = true
+
+[signals.epc]
+name = "Presión solenoide EPC"
+command = "2211B4"
+response_prefix = "6211B4"
+ecu = "trans"
+priority = "high"
+data_bytes = 2
+signed = false
+scale = 0.0689476
+offset = 0.0
+unit = "kPa"
+optional = true
+
+[signals.solenoids]
+name = "Estado solenoides SSA-SSE / TCC"
+command = "2211B2"
+response_prefix = "6211B2"
+ecu = "trans"
+priority = "high"
+data_bytes = 1
+signed = false
+scale = 1.0
+offset = 0.0
+unit = "bitmask"
+optional = true
+bit_labels = ["SSA", "SSB", "SSC", "SSD", "SSE", "TCC"]

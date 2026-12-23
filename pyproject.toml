@@ -1,0 +1,52 @@
+[build-system]
+requires = ["setuptools>=69.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "focusscan"
+version = "0.1.0"
+description = "Diagnóstico y telemetría OBD2/UDS en tiempo real para Ford Focus Mk2.5 (4F27E) en Linux y Steam Deck"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+dependencies = [
+    "PySide6>=6.7.0",
+    "pyqtgraph>=0.13.7",
+    "numpy>=1.26.0",
+    "bleak>=0.22.0",
+    "pyserial>=3.5",
+    "pyarrow>=17.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.24.0",
+    "pytest-qt>=4.4.0",
+    "ruff>=0.6.0",
+]
+
+[project.scripts]
+focusscan = "main:main"
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+py-modules = ["config", "models", "main"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+addopts = "-ra"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+ignore = ["B008"]
