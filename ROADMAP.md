@@ -42,28 +42,28 @@ Seguimiento por hitos verificables del proyecto **FocusScan**. Cada hito solo se
 **Objetivo:** Construir el protocolo completo sobre el transporte desacoplado para maximizar los Hz reales en HS-CAN 11-bit 500 kbps, autodetectar PCM/TCM y capturar DTCs al instante sin interrumpir ni corromper la sesión.
 
 ### Entregables
-- [ ] Implementar `src/obd/elm327.py`:
-  - [ ] Inicialización robusta HS-CAN (`ATZ`/`ATWS`, `ATE0`, `ATL0`, `ATS1`, `ATH0`, `ATSP6`, ajuste adaptativo de timeout y tolerancia a clones ELM327 v1.5 y STN/vLinker).
-  - [ ] Parser de tramas CAN single-frame y ensamblador **ISO-TP multi-frame** (`10 xx`, `21..2F`) + limpieza de respuestas `SEARCHING...`, `NO DATA`, `STOPPED`, `BUS INIT`.
-- [ ] Implementar `src/obd/ecus.py`:
-  - [ ] Autodetección de módulo de transmisión probando TCM (`7E1`/`7E9`) y PCM (`7E0`/`7E8`) para `2211B3` y TFT (`221674` con fallback automático a `221E1C`).
-  - [ ] Cambio optimizado de cabeceras (`ATSH`) minimizando comandos redundantes para no penalizar Hz.
-- [ ] Implementar `src/obd/pids.py`:
-  - [ ] Motor de decodificación guiado por `pids_focus_4f27e.toml` (fórmulas lineales, signos, máscaras de bits, escala TFT °C/°F calibrable y cálculo derivado `RPM / VSS`).
-- [ ] Implementar `src/obd/dtc.py`:
-  - [ ] Lectura y decodificación de DTCs: Modo `03` (almacenados), Modo `07` (pendientes) y UDS `19 02 FF` (incluyendo byte de estado y subcódigo) tanto en PCM (`7E0`) como en TCM (`7E1`).
-  - [ ] Diccionario offline de códigos relevantes Ford / 4F27E (`P0700`–`P0799`, `P0800`–`P0899`, `U0100`/`U0101`, etc.).
-- [ ] Implementar `src/obd/scheduler.py`:
-  - [ ] Planificador de sondeo por prioridad:
+- [x] Implementar `src/obd/elm327.py`:
+  - [x] Inicialización robusta HS-CAN (`ATZ`/`ATWS`, `ATE0`, `ATL0`, `ATS1`, `ATH0`, `ATSP6`, ajuste adaptativo de timeout y tolerancia a clones ELM327 v1.5 y STN/vLinker).
+  - [x] Parser de tramas CAN single-frame y ensamblador **ISO-TP multi-frame** (`10 xx`, `21..2F`) + limpieza de respuestas `SEARCHING...`, `NO DATA`, `STOPPED`, `BUS INIT`.
+- [x] Implementar `src/obd/ecus.py`:
+  - [x] Autodetección de módulo de transmisión probando TCM (`7E1`/`7E9`) y PCM (`7E0`/`7E8`) para `2211B3` y TFT (`221674` con fallback automático a `221E1C`).
+  - [x] Cambio optimizado de cabeceras (`ATSH`) minimizando comandos redundantes para no penalizar Hz.
+- [x] Implementar `src/obd/pids.py`:
+  - [x] Motor de decodificación guiado por `pids_focus_4f27e.toml` (fórmulas lineales, signos, máscaras de bits, escala TFT °C/°F calibrable y cálculo derivado `RPM / VSS`).
+- [x] Implementar `src/obd/dtc.py`:
+  - [x] Lectura y decodificación de DTCs: Modo `03` (almacenados), Modo `07` (pendientes) y UDS `19 02 FF` (incluyendo byte de estado y subcódigo) tanto en PCM (`7E0`) como en TCM (`7E1`).
+  - [x] Diccionario offline de códigos relevantes Ford / 4F27E (`P0700`–`P0799`, `P0800`–`P0899`, `U0100`/`U0101`, etc.).
+- [x] Implementar `src/obd/scheduler.py`:
+  - [x] Planificador de sondeo por prioridad:
     - **Alta frecuencia:** RPM (`010C`), VSS (`010D`), TPS (`0111`), Carga (`0104`), Marcha (`2211B3`), relación `RPM/VSS` y DIDs extendidos habilitados.
     - **Baja frecuencia (cada 2–5 s):** TFT (`221674`/`221E1C`) y ECT (`0105`).
-  - [ ] Interrupción prioritaria atómica para **snapshot de falla + DTCs** (pausa polling, captura `03`/`07`/`19 02 FF` en `7E0` y `7E1`, guarda en SQLite con flush inmediato y reanuda).
-  - [ ] Captura automática de DTCs al iniciar y cerrar sesión, más cálculo de Hz reales y latencia por ciclo.
+  - [x] Interrupción prioritaria atómica para **snapshot de falla + DTCs** (pausa polling, captura `03`/`07`/`19 02 FF` en `7E0` y `7E1`, guarda en SQLite con flush inmediato y reanuda).
+  - [x] Captura automática de DTCs al iniciar y cerrar sesión, más cálculo de Hz reales y latencia por ciclo.
 
 ### Criterio de validación (Hito 2)
-- [ ] Pruebas unitarias de parser ISO-TP multi-frame, decodificación de PIDs/DIDs Ford, fallback de TFT `221674 -> 221E1C`, decodificador de DTCs (`03`, `07`, `19 02 FF`) y autodetección TCM vs PCM.
-- [ ] Pruebas de integración con `MockElm327Transport`: flujo completo de sesión (start DTCs -> alta frecuencia + baja frecuencia -> inyección de fallo 3.ª/4.ª -> disparo de snapshot DTC prioritario -> stop DTCs -> SQLite WAL + Parquet).
-- [ ] `uv run pytest` y `uv run ruff check src tests` en verde.
+- [x] Pruebas unitarias de parser ISO-TP multi-frame, decodificación de PIDs/DIDs Ford, fallback de TFT `221674 -> 221E1C`, decodificador de DTCs (`03`, `07`, `19 02 FF`) y autodetección TCM vs PCM.
+- [x] Pruebas de integración con `MockElm327Transport`: flujo completo de sesión (start DTCs -> alta frecuencia + baja frecuencia -> inyección de fallo 3.ª/4.ª -> disparo de snapshot DTC prioritario -> stop DTCs -> SQLite WAL + Parquet).
+- [x] `uv run pytest` y `uv run ruff check src tests` en verde.
 
 ---
 

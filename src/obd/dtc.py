@@ -1,0 +1,266 @@
+"""OBD2 (Mode 03/07) and UDS (19 02 FF) DTC reader, decoder, and offline Ford 4F27E dictionary."""
+
+from __future__ import annotations
+
+import contextlib
+from dataclasses import dataclass
+
+from models import DtcRecord, now_timestamps
+from obd.elm327 import Elm327Client, ObdProtocolError, parse_obd_response
+from transport.base import TransportError
+
+_DTC_PREFIXES = ("P", "C", "B", "U")
+
+FORD_4F27E_DTC_CATALOG: dict[str, str] = {
+    "P0700": "Solicitud de testigo MIL desde el sistema de control de transmisión (TCM)",
+    "P0705": "Falla en circuito del sensor de rango de transmisión (TR/PRNDL)",
+    "P0706": "Rango/rendimiento del circuito del sensor de rango de transmisión (TR)",
+    "P0707": "Señal baja en circuito del sensor de rango de transmisión",
+    "P0708": "Señal alta en circuito del sensor de rango de transmisión",
+    "P0710": "Falla en circuito del sensor de temperatura del fluido de transmisión (TFT)",
+    "P0711": "Rango/rendimiento del sensor TFT",
+    "P0712": "Señal baja (cortocircuito) en sensor TFT",
+    "P0713": "Señal alta (circuito abierto) en sensor TFT",
+    "P0715": "Falla en circuito del sensor de velocidad de turbina (TSS)",
+    "P0717": "Sin señal del sensor de velocidad de turbina (TSS)",
+    "P0720": "Falla en circuito del sensor de velocidad de eje de salida (OSS)",
+    "P0722": "Sin señal del sensor de velocidad de eje de salida (OSS)",
+    "P0730": "Relación de engranaje incorrecta (patinamiento general 4F27E)",
+    "P0731": "Relación de engranaje incorrecta en 1.ª velocidad",
+    "P0732": "Relación de engranaje incorrecta en 2.ª velocidad",
+    "P0733": (
+        "Relación de engranaje incorrecta en 3.ª velocidad (posible fuga circuito 3-4 / end cover)"
+    ),
+    "P0734": (
+        "Relación de engranaje incorrecta en 4.ª velocidad (pérdida 4.ª / banda OD / end cover)"
+    ),
+    "P0740": "Falla en circuito del embrague del convertidor de par (TCC)",
+    "P0741": "Rendimiento o atascamiento en apagado del embrague del convertidor de par (TCC)",
+    "P0743": "Falla eléctrica en solenoide del convertidor de par (TCC)",
+    "P0744": "Falla intermitente en circuito del convertidor de par (TCC)",
+    "P0745": "Falla en solenoide de control de presión de línea (EPC)",
+    "P0748": "Falla eléctrica en solenoide de presión de línea (EPC)",
+    "P0750": "Falla en solenoide de cambio A (SSA)",
+    "P0751": "Rendimiento / atascado apagado en solenoide de cambio A (SSA)",
+    "P0752": "Atascado encendido en solenoide de cambio A (SSA)",
+    "P0753": "Falla eléctrica en circuito del solenoide de cambio A (SSA)",
+    "P0755": "Falla en solenoide de cambio B (SSB)",
+    "P0756": "Rendimiento / atascado apagado en solenoide de cambio B (SSB)",
+    "P0758": "Falla eléctrica en circuito del solenoide de cambio B (SSB)",
+    "P0760": "Falla en solenoide de cambio C (SSC)",
+    "P0761": "Rendimiento / atascado apagado en solenoide de cambio C (SSC)",
+    "P0763": "Falla eléctrica en circuito del solenoide de cambio C (SSC)",
+    "P0765": "Falla en solenoide de cambio D (SSD)",
+    "P0766": "Rendimiento / atascado apagado en solenoide de cambio D (SSD)",
+    "P0768": "Falla eléctrica en circuito del solenoide de cambio D (SSD)",
+    "P0770": "Falla en solenoide de cambio E (SSE)",
+    "P0771": "Rendimiento / atascado apagado en solenoide de cambio E (SSE)",
+    "P0773": "Falla eléctrica en circuito del solenoide de cambio E (SSE)",
+    "P0775": "Falla en solenoide de control de presión B",
+    "P0778": "Falla eléctrica en solenoide de control de presión B",
+    "P0841": "Rango/rendimiento del sensor/interruptor de presión de fluido A",
+    "P0882": "Tensión de alimentación baja hacia TCM",
+    "P0883": "Tensión de alimentación alta hacia TCM",
+    "P0894": "Deslizamiento detectado en componente interno de transmisión",
+    "P1700": "Falla indeterminada de transmisión (falla en neutral)",
+    "P1702": "Falla intermitente en circuito de sensor de rango de transmisión (TRS)",
+    "P1705": "Sensor TRS fuera de rango en autodiagnóstico",
+    "P1711": "Sensor TFT fuera de rango en autodiagnóstico",
+    "P1744": "Deslizamiento excesivo del sistema de embrague del convertidor de par (TCC)",
+    "P1780": "Interruptor de cancelación de sobremarcha (O/D) fuera de rango",
+    "U0073": "Bus de comunicación CAN apagado (Bus Off)",
+    "U0100": "Pérdida de comunicación con módulo de control del motor (PCM/ECM)",
+    "U0101": "Pérdida de comunicación con módulo de control de transmisión (TCM)",
+    "U0121": "Pérdida de comunicación con módulo ABS",
+    "U0401": "Datos no válidos recibidos desde PCM/ECM",
+    "U0402": "Datos no válidos recibidos desde TCM",
+}
+
+
+@dataclass(slots=True)
+class UdsDtcEntry:
+    code: str
+    base_code: str
+    ftb: int
+    status_byte: int
+    status_flags: list[str]
+
+
+def decode_sae_dtc(byte0: int, byte1: int) -> str | None:
+    """Decode two SAE J2012 bytes into a 5-character DTC (e.g. 'P0733'), or None for 00 00."""
+    if byte0 == 0x00 and byte1 == 0x00:
+        return None
+    prefix = _DTC_PREFIXES[(byte0 & 0xC0) >> 6]
+    digit2 = (byte0 & 0x30) >> 4
+    digit3 = byte0 & 0x0F
+    digit4 = (byte1 & 0xF0) >> 4
+    digit5 = byte1 & 0x0F
+    return f"{prefix}{digit2:X}{digit3:X}{digit4:X}{digit5:X}"
+
+
+def decode_uds_status_flags(status_byte: int) -> list[str]:
+    """Decode ISO 14229-1 UDS DTC status mask bits into human-readable labels."""
+    bit_names = (
+        (0x01, "testFailed"),
+        (0x02, "testFailedThisOperationCycle"),
+        (0x04, "pendingDTC"),
+        (0x08, "confirmedDTC"),
+        (0x10, "testNotCompletedSinceLastClear"),
+        (0x20, "testFailedSinceLastClear"),
+        (0x40, "testNotCompletedThisOperationCycle"),
+        (0x80, "warningIndicatorRequested"),
+    )
+    return [name for mask, name in bit_names if status_byte & mask]
+
+
+def describe_dtc(code: str) -> str:
+    """Return offline Spanish description for Ford 4F27E/OBD2/UDS DTCs."""
+    upper = code.upper()
+    if upper in FORD_4F27E_DTC_CATALOG:
+        return FORD_4F27E_DTC_CATALOG[upper]
+    base = upper.split("-", 1)[0]
+    if base in FORD_4F27E_DTC_CATALOG:
+        return FORD_4F27E_DTC_CATALOG[base]
+    prefix_desc = {
+        "P": "Código de tren motriz / transmisión",
+        "C": "Código de chasis",
+        "B": "Código de carrocería",
+        "U": "Código de red de comunicación CAN",
+    }
+    return prefix_desc.get(base[:1], "Código de falla OBD2/UDS")
+
+
+def parse_obd_mode03_07(payload: bytes, expected_response_sid: int) -> list[str]:
+    """Parse SAE J1979 Mode 03 (0x43) or Mode 07 (0x47) CAN response into DTC code list."""
+    if not payload or payload[0] != expected_response_sid:
+        raise ObdProtocolError(
+            f"Respuesta inesperada para servicio {expected_response_sid:02X}: "
+            f"{payload.hex().upper()}"
+        )
+    if len(payload) == 1:
+        return []
+
+    # Standard ISO 15765-4 CAN format: [0x43|0x47, count, dtc1_hi, dtc1_lo, ...]
+    data = payload[1:]
+    count = data[0]
+    if len(data) == 1 and count == 0:
+        return []
+
+    if len(data) >= 1 + count * 2 and (len(data) - 1) % 2 == 0:
+        dtc_bytes = data[1 : 1 + count * 2]
+    elif len(data) % 2 == 0:
+        # Fallback for adapters/ECUs omitting the CAN DTC count byte
+        dtc_bytes = data
+    else:
+        dtc_bytes = data[1:]
+
+    codes: list[str] = []
+    for idx in range(0, len(dtc_bytes) - 1, 2):
+        code = decode_sae_dtc(dtc_bytes[idx], dtc_bytes[idx + 1])
+        if code is not None:
+            codes.append(code)
+    return codes
+
+
+def parse_uds_1902(payload: bytes) -> list[UdsDtcEntry]:
+    """Parse UDS 19 02 FF response (59 02 <availMask> [<hi> <mid> <ftb> <status>]...)."""
+    if len(payload) < 3 or payload[0] != 0x59 or payload[1] != 0x02:
+        raise ObdProtocolError(f"Respuesta UDS 19 02 inválida: {payload.hex().upper()}")
+    body = payload[3:]
+    entries: list[UdsDtcEntry] = []
+    for idx in range(0, len(body) - 3, 4):
+        hi, mid, ftb, status = body[idx], body[idx + 1], body[idx + 2], body[idx + 3]
+        base = decode_sae_dtc(hi, mid)
+        if base is None:
+            continue
+        full_code = f"{base}-{ftb:02X}" if ftb != 0x00 else base
+        entries.append(
+            UdsDtcEntry(
+                code=full_code,
+                base_code=base,
+                ftb=ftb,
+                status_byte=status,
+                status_flags=decode_uds_status_flags(status),
+            )
+        )
+    return entries
+
+
+async def read_all_dtcs(
+    client: Elm327Client,
+    session_id: str,
+    trigger: str,
+    event_id: str | None = None,
+    ecus: tuple[str, ...] = ("7E0", "7E1"),
+    timeout: float = 2.0,
+) -> list[DtcRecord]:
+    """Read Mode 03, Mode 07, and UDS 19 02 FF across PCM (7E0) and TCM (7E1) safely.
+
+    Always restores the previously active CAN header so live polling can resume cleanly.
+    """
+    previous_header = client.current_tx_header
+    records: list[DtcRecord] = []
+
+    try:
+        for ecu in ecus:
+            ecu_addr = ecu.strip().upper().zfill(3)
+
+            # Mode 03 (Stored) and Mode 07 (Pending)
+            for cmd, resp_sid in (("03", 0x43), ("07", 0x47)):
+                try:
+                    raw = await client.request_raw(cmd, tx_header=ecu_addr, timeout=timeout)
+                    payload = parse_obd_response(raw)
+                    codes = parse_obd_mode03_07(payload, expected_response_sid=resp_sid)
+                    ts_mono, ts_utc = now_timestamps()
+                    for code in codes:
+                        records.append(
+                            DtcRecord(
+                                session_id=session_id,
+                                event_id=event_id,
+                                ts_mono_ms=ts_mono,
+                                ts_utc_ms=ts_utc,
+                                trigger=trigger,
+                                ecu_address=ecu_addr,
+                                service=cmd,
+                                code=code,
+                                status_byte=None,
+                                raw_hex=payload.hex().upper(),
+                                description=describe_dtc(code),
+                            )
+                        )
+                except (ObdProtocolError, TransportError):
+                    continue
+
+            # UDS 19 02 FF (ReadDTCInformation: reportDTCByStatusMask)
+            try:
+                raw = await client.request_raw("1902FF", tx_header=ecu_addr, timeout=timeout)
+                payload = parse_obd_response(raw)
+                uds_entries = parse_uds_1902(payload)
+                ts_mono, ts_utc = now_timestamps()
+                for entry in uds_entries:
+                    flags_txt = ", ".join(entry.status_flags)
+                    desc = describe_dtc(entry.base_code)
+                    if flags_txt:
+                        desc = f"{desc} [{flags_txt}]"
+                    records.append(
+                        DtcRecord(
+                            session_id=session_id,
+                            event_id=event_id,
+                            ts_mono_ms=ts_mono,
+                            ts_utc_ms=ts_utc,
+                            trigger=trigger,
+                            ecu_address=ecu_addr,
+                            service="1902FF",
+                            code=entry.code,
+                            status_byte=entry.status_byte,
+                            raw_hex=payload.hex().upper(),
+                            description=desc,
+                        )
+                    )
+            except (ObdProtocolError, TransportError):
+                continue
+    finally:
+        with contextlib.suppress(Exception):
+            await client.set_header(previous_header)
+
+    return records
