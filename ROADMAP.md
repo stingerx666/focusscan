@@ -72,21 +72,21 @@ Seguimiento por hitos verificables del proyecto **FocusScan**. Cada hito solo se
 **Objetivo:** Entregar una interfaz de escritorio táctil de alto contraste, fluida y 100% no bloqueante para operar en cabina (Steam Deck o portátil Ubuntu) durante pruebas de ruta reales.
 
 ### Entregables
-- [ ] Implementar `src/ui/theme.py`: hoja de estilos Qt modo oscuro de alto contraste, tipografía legible en movimiento y tamaños táctiles mínimos (>= 56 px) adaptados a `1280x800` y pantallas grandes.
-- [ ] Implementar `src/ui/workers.py`: puente de concurrencia (`QThread` / loop de adquisición + `StorageWriter`) con throttling de refresco visual (20–30 FPS) para mantener la GUI fluida sin perder muestras de alta frecuencia.
-- [ ] Implementar `src/ui/controls.py` y `src/ui/gamepad.py`:
-  - [ ] Selector de transporte (BLE scan, RFCOMM MAC/`/dev/rfcomm*`, Simulador Mock con escenarios).
-  - [ ] Botones grandes: Conectar/Desconectar, Iniciar/Detener Grabación, Selector de perfil de sondeo y Exportar sesión a Parquet.
-  - [ ] Botón prominente **"MARCAR FALLA + SNAPSHOT DTC"** activable por toque/clic, tecla `Espacio` y botón de gamepad Linux (`/dev/input/js*` o mapeo Steam Input sin `root`).
-- [ ] Implementar `src/ui/telemetry_view.py`:
-  - [ ] Tarjetas KPI grandes: Marcha comandada, RPM, VSS, `RPM/VSS`, TFT, TPS, Carga, Hz efectivos y módulo activo (`PCM`/`TCM`).
-  - [ ] Gráficas `pyqtgraph` en tiempo real con buffers circulares `numpy` (RPM/VSS/Marcha, `RPM/VSS` con bandas nominales 4F27E + TPS, tendencia térmica TFT/ECT) y líneas verticales en vivo al marcar fallas.
-  - [ ] Panel de DTCs capturados en la sesión (código, módulo, servicio `03`/`07`/`UDS`, estado y descripción) y calibración rápida de escala TFT (°C/°F).
-- [ ] Implementar `src/main.py`: arranque unificado con flags `--mock`, `--scenario`, `--steamdeck` y empaquetado listo para `uv run focusscan`.
+- [x] Implementar `src/ui/theme.py`: hoja de estilos Qt modo oscuro de alto contraste, tipografía legible en movimiento y tamaños táctiles mínimos (>= 56 px) adaptados a `1280x800` y pantallas grandes.
+- [x] Implementar `src/ui/workers.py`: puente de concurrencia (`QThread` / loop de adquisición + `StorageWriter`) con throttling de refresco visual (20–30 FPS) para mantener la GUI fluida sin perder muestras de alta frecuencia.
+- [x] Implementar `src/ui/controls.py` y `src/ui/gamepad.py`:
+  - [x] Selector de transporte (BLE scan, RFCOMM MAC/`/dev/rfcomm*`, Simulador Mock con escenarios).
+  - [x] Botones grandes: Conectar/Desconectar, Iniciar/Detener Grabación, Selector de perfil de sondeo y Exportar sesión a Parquet.
+  - [x] Botón prominente **"MARCAR FALLA + SNAPSHOT DTC"** activable por toque/clic, tecla `Espacio` y botón de gamepad Linux (`/dev/input/js*` o mapeo Steam Input sin `root`).
+- [x] Implementar `src/ui/telemetry_view.py`:
+  - [x] Tarjetas KPI grandes: Marcha comandada, RPM, VSS, `RPM/VSS`, TFT, TPS, Carga, Hz efectivos y módulo activo (`PCM`/`TCM`).
+  - [x] Gráficas `pyqtgraph` en tiempo real con buffers circulares `numpy` (RPM/VSS/Marcha, `RPM/VSS` con bandas nominales 4F27E + TPS, tendencia térmica TFT/ECT) y líneas verticales en vivo al marcar fallas.
+  - [x] Panel de DTCs capturados en la sesión (código, módulo, servicio `03`/`07`/`UDS`, estado y descripción) y calibración rápida de escala TFT (°C/°F).
+- [x] Implementar `src/main.py`: arranque unificado con flags `--mock`, `--scenario`, `--steamdeck` y empaquetado listo para `uv run focusscan`.
 
 ### Criterio de validación (Hito 3)
-- [ ] Pruebas automatizadas con `pytest-qt` (`QT_QPA_PLATFORM=offscreen`): carga en `1280x800`, conexión al simulador Mock, inicio/fin de grabación, disparo de **"MARCAR FALLA + SNAPSHOT DTC"** por botón y por tecla `Espacio`, verificación de que el hilo Qt no se bloquea y que los registros llegan a SQLite/Parquet.
-- [ ] `QT_QPA_PLATFORM=offscreen uv run pytest` y `uv run ruff check src tests` en verde.
+- [x] Pruebas automatizadas con `pytest-qt` (`QT_QPA_PLATFORM=offscreen`): carga en `1280x800`, conexión al simulador Mock, inicio/fin de grabación, disparo de **"MARCAR FALLA + SNAPSHOT DTC"** por botón y por tecla `Espacio`, verificación de que el hilo Qt no se bloquea y que los registros llegan a SQLite/Parquet.
+- [x] `QT_QPA_PLATFORM=offscreen uv run pytest` y `uv run ruff check src tests` en verde.
 
 ---
 

@@ -1,9 +1,12 @@
-"""CLI entry point for FocusScan (GUI launched in Milestone 3)."""
+"""Unified CLI and PySide6 GUI launcher for FocusScan (Ubuntu & SteamOS / Steam Deck)."""
 
 from __future__ import annotations
 
 import argparse
 import sys
+from pathlib import Path
+
+from config import load_pid_config
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -14,7 +17,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--mock",
         action="store_true",
-        help="Usar simulador MockElm327Transport (sin adaptador Bluetooth físico)",
+        help="Seleccionar y auto-conectar el simulador MockElm327Transport (sin Bluetooth físico)",
     )
     parser.add_argument(
         "--scenario",
@@ -25,7 +28,18 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--steamdeck",
         action="store_true",
-        help="Optimizar geometría y controles táctiles para Steam Deck (1280x800)",
+        help="Optimizar ventana y controles táctiles para Steam Deck (1280x800)",
+    )
+    parser.add_argument(
+        "--config",
+        type=Path,
+        default=None,
+        help="Ruta opcional a un archivo TOML personalizado de PIDs/DIDs",
+    )
+    parser.add_argument(
+        "--no-gamepad",
+        action="store_true",
+        help="Desactivar escucha de gamepad Linux (/dev/input/js*)",
     )
     return parser
 
@@ -33,11 +47,27 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    print(
-        f"FocusScan core inicializado (mock={args.mock}, scenario={args.scenario}, "
-        f"steamdeck={args.steamdeck}). La GUI PySide6 se activa en el Hito 3."
+
+    config = load_pid_config(args.config)
+
+    from PySide6.QtWidgets import QApplication
+
+    from ui.main_window import MainWindow
+
+    app = QApplication.instance() or QApplication(sys.argv)
+    window = MainWindow(
+        config=config,
+        default_mock=args.mock,
+        default_scenario=args.scenario,
+        steamdeck_mode=args.steamdeck,
+        enable_gamepad=not args.no_gamepad,
     )
-    return 0
+    window.show()
+
+    if args.mock:
+        window.controls.connect_button.click()
+
+    return int(app.exec())
 
 
 if __name__ == "__main__":

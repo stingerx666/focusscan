@@ -1,0 +1,182 @@
+"""Milestone 3 pytest-qt GUI tests (headless via QT_QPA_PLATFORM=offscreen)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QApplication
+
+from config import load_pid_config
+from main import build_parser
+from models import EventSource, EventType, TelemetrySample
+from storage.parquet_export import load_session_from_parquet
+from storage.reader import StorageReader
+from ui.main_window import MainWindow
+from ui.telemetry_view import TelemetryRingBuffer
+
+
+def test_cli_parser_flags() -> None:
+    parser = build_parser()
+    args = parser.parse_args(
+        ["--mock", "--scenario", "slip_3_loss_4", "--steamdeck", "--no-gamepad"]
+    )
+    assert args.mock is True
+    assert args.scenario == "slip_3_loss_4"
+    assert args.steamdeck is True
+    assert args.no_gamepad is True
+
+
+def test_telemetry_ring_buffer_wraparound() -> None:
+    buf = TelemetryRingBuffer(capacity=4)
+    for i in range(6):
+        buf.append(
+            TelemetrySample(
+                session_id="s1",
+                ts_mono_ms=1000 + i * 100,
+                ts_utc_ms=2000 + i * 100,
+                rpm=1000.0 + i * 100.0,
+                vss_kmh=50.0,
+                gear_cmd=3,
+                rpm_vss_ratio=(1000.0 + i * 100.0) / 50.0,
+                tft_c=85.0,
+                ect_c=90.0,
+            )
+        )
+    arr = buf.arrays()
+    assert len(arr["t"]) == 4
+    assert list(arr["rpm"]) == [1200.0, 1300.0, 1400.0, 1500.0]
+
+
+def test_steamdeck_1280x800_layout_and_touch_controls(qtbot, tmp_path: Path) -> None:
+    cfg = load_pid_config()
+    window = MainWindow(
+        config=cfg,
+        default_mock=True,
+        default_scenario="slip_3_loss_4",
+        steamdeck_mode=True,
+        db_path=tmp_path / "deck.sqlite",
+        exports_dir=tmp_path / "exports",
+        enable_gamepad=False,
+        mock_latency_ms=0.0,
+    )
+    qtbot.addWidget(window)
+    window.show()
+    qtbot.waitExposed(window)
+
+    assert window.width() == 1280
+    assert window.height() == 800
+    assert window.controls.fault_button.height() >= 64
+    assert window.controls.connect_button.height() >= 56
+    assert window.controls.record_button.height() >= 56
+    assert window.controls.export_button.height() >= 56
+    assert window.tabs.count() == 2
+
+    window.close()
+
+
+def test_gui_end_to_end_mock_recording_fault_button_space_and_parquet(
+    qtbot,
+    tmp_path: Path,
+) -> None:
+    cfg = load_pid_config()
+    db_path = tmp_path / "gui_e2e.sqlite"
+    exports_dir = tmp_path / "exports"
+
+    window = MainWindow(
+        config=cfg,
+        default_mock=True,
+        default_scenario="slip_3_loss_4",
+        steamdeck_mode=True,
+        db_path=db_path,
+        exports_dir=exports_dir,
+        enable_gamepad=False,
+        mock_latency_ms=1.0,
+    )
+    qtbot.addWidget(window)
+    window.show()
+    qtbot.waitExposed(window)
+
+    # Acquisition worker must run on a separate thread from Qt main thread
+    app = QApplication.instance()
+    assert app is not None
+    assert window.worker.isRunning()
+    assert window.worker._loop is not None
+
+    # 1. Connect Mock transport via button
+    with qtbot.waitSignal(window.worker.connection_changed, timeout=4000) as conn_sig:
+        qtbot.mouseClick(window.controls.connect_button, Qt.MouseButton.LeftButton)
+    assert conn_sig.args[0] is True
+    assert window.controls.record_button.isEnabled()
+
+    # 2. Start recording via button
+    with qtbot.waitSignal(window.worker.session_started, timeout=5000) as start_sig:
+        qtbot.mouseClick(window.controls.record_button, Qt.MouseButton.LeftButton)
+    meta, detected_ecu, _initial_dtcs = start_sig.args
+    assert detected_ecu.trans_tx == "7E1"
+    assert window.controls.fault_button.isEnabled()
+
+    # 3. Wait for live throttled telemetry batch & verify KPIs/curves update
+    with qtbot.waitSignal(window.worker.samples_batch_ready, timeout=4000):
+        pass
+    assert window.telemetry_view.kpi_rpm.value_label.text() != "--"
+    assert len(window.telemetry_view.buffer.arrays()["t"]) >= 1
+
+    # 4. Jump simulator to 4th-gear loss so DTCs P0733/P0734/P0750 are active
+    window.worker.mock_jump_to_fault("loss_4")
+    with qtbot.waitSignal(window.worker.samples_batch_ready, timeout=4000):
+        pass
+
+    # 5. Trigger MARCAR FALLA + SNAPSHOT DTC via giant touch button
+    with qtbot.waitSignal(window.worker.dtc_snapshot_ready, timeout=5000) as dtc_sig:
+        qtbot.mouseClick(window.controls.fault_button, Qt.MouseButton.LeftButton)
+    trigger, dtc_records = dtc_sig.args
+    assert trigger == "manual_fault"
+    assert {"P0733", "P0734", "P0750"} <= {d.code for d in dtc_records}
+    assert window.telemetry_view.dtc_table.rowCount() >= 3
+    assert len(window.telemetry_view._fault_lines) == 3  # 1 marker across 3 plots
+
+    # 6. Trigger MARCAR FALLA + SNAPSHOT DTC via Spacebar shortcut
+    with qtbot.waitSignal(window.worker.event_recorded, timeout=5000) as space_ev_sig:
+        window.space_shortcut.activated.emit()
+    assert space_ev_sig.args[0].source == EventSource.KEYBOARD_SPACE
+    assert space_ev_sig.args[0].event_type == EventType.MANUAL_FAULT
+    assert len(window.telemetry_view._fault_lines) == 6  # 2 markers across 3 plots
+
+    # 7. Quick TFT unit toggle °C -> °F updates KPI immediately
+    idx_f = window.telemetry_view.tft_unit_combo.findData("F")
+    window.telemetry_view.tft_unit_combo.setCurrentIndex(idx_f)
+    assert "°F" in window.telemetry_view.kpi_tft.value_label.text()
+
+    # 8. Stop recording
+    with qtbot.waitSignal(window.worker.session_stopped, timeout=5000) as stop_sig:
+        qtbot.mouseClick(window.controls.record_button, Qt.MouseButton.LeftButton)
+    stopped_sid, _end_dtcs = stop_sig.args
+    assert stopped_sid == meta.session_id
+
+    # 9. Export to Apache Parquet off the Qt thread
+    with qtbot.waitSignal(window.parquet_exported, timeout=5000) as pq_sig:
+        qtbot.mouseClick(window.controls.export_button, Qt.MouseButton.LeftButton)
+    pq_res = pq_sig.args[0]
+    assert pq_res.samples_path.is_file()
+    assert list(exports_dir.glob("*.csv")) == []
+
+    # 10. Verify SQLite WAL & Parquet parity
+    with StorageReader(db_path) as reader:
+        assert reader.get_journal_mode() == "wal"
+        sql_samples = reader.get_samples(meta.session_id)
+        sql_events = reader.get_events(meta.session_id)
+        sql_dtcs = reader.get_dtcs(meta.session_id)
+
+    assert len(sql_samples) >= 2
+    manual_sources = {e.source for e in sql_events if e.event_type == EventType.MANUAL_FAULT}
+    assert {EventSource.TOUCH, EventSource.KEYBOARD_SPACE} <= manual_sources
+    assert {"P0733", "P0734", "P0750"} <= {d.code for d in sql_dtcs}
+
+    pq_meta, pq_samples, pq_events, pq_dtcs = load_session_from_parquet(pq_res.samples_path)
+    assert pq_meta.session_id == meta.session_id
+    assert len(pq_samples) == len(sql_samples)
+    assert len(pq_events) == len(sql_events)
+    assert len(pq_dtcs) == len(sql_dtcs)
+
+    window.close()
