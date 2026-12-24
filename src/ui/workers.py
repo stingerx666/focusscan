@@ -13,11 +13,13 @@ from PySide6.QtCore import QThread, Signal
 from config import FocusScanConfig
 from models import (
     DtcRecord,
+    DtcTrigger,
     EventSource,
     SessionEvent,
     TelemetrySample,
     TransportType,
 )
+from obd.dtc import TransmissionDtcScanResult, is_transmission_dtc, read_transmission_dtcs
 from obd.elm327 import Elm327Client
 from obd.scheduler import PollingScheduler, SchedulerMetrics
 from storage.parquet_export import ParquetExportResult, export_session_to_parquet
@@ -55,6 +57,7 @@ class AcquisitionWorker(QThread):
     samples_batch_ready = Signal(list, object)  # list[TelemetrySample], SchedulerMetrics
     event_recorded = Signal(object)  # SessionEvent
     dtc_snapshot_ready = Signal(str, list)  # trigger, list[DtcRecord]
+    transmission_dtc_scan_completed = Signal(object)  # TransmissionDtcScanResult
     ble_devices_found = Signal(list)  # list[DiscoveredDevice]
     error_occurred = Signal(str)
 
@@ -303,6 +306,44 @@ class AcquisitionWorker(QThread):
             await self._scheduler.trigger_fault_snapshot(label=label, source=source)
         except Exception as exc:
             self.error_occurred.emit(f"Error capturando snapshot DTC: {exc}")
+
+    def read_transmission_dtcs(self) -> None:
+        """Scan TCM (7E1) & PCM (7E0) DTCs on demand (works both while idle and while recording)."""
+        self._schedule(self._read_transmission_dtcs_coro())
+
+    async def _read_transmission_dtcs_coro(self) -> None:
+        if self._client is None or self._transport is None or not self._transport.is_connected:
+            self.error_occurred.emit("Conecta un adaptador (o el simulador Mock) para leer DTCs")
+            return
+        try:
+            veh = self.config.vehicle
+            ecus = (veh.tcm_tx, veh.pcm_tx)
+            if self._scheduler is not None and self._scheduler.is_running:
+                records = await self._scheduler.scan_dtcs_now(trigger=DtcTrigger.MANUAL_SCAN)
+                trans_only = [r for r in records if is_transmission_dtc(r.code, r.ecu_address)]
+                scan_res = TransmissionDtcScanResult(
+                    all_records=records,
+                    transmission_records=trans_only,
+                    ecus_scanned=list(ecus),
+                    protocols_responded=sorted({f"{r.ecu_address}:{r.service}" for r in records}),
+                )
+                self.transmission_dtc_scan_completed.emit(scan_res)
+                return
+
+            # Standalone parked scan (not recording): ensure ELM327 HS-CAN is initialized once
+            if self._client.capabilities is None:
+                await self._client.initialize(protocol=veh.protocol)
+
+            scan_res = await read_transmission_dtcs(
+                client=self._client,
+                session_id=self._last_session_id or "manual_scan",
+                trigger=DtcTrigger.MANUAL_SCAN,
+                ecus=ecus,
+            )
+            self.dtc_snapshot_ready.emit(DtcTrigger.MANUAL_SCAN, scan_res.all_records)
+            self.transmission_dtc_scan_completed.emit(scan_res)
+        except Exception as exc:
+            self.error_occurred.emit(f"Error leyendo DTCs de transmisión: {exc}")
 
     def change_polling_profile(self, profile_key: str) -> None:
         self._schedule(self._change_profile_coro(profile_key))

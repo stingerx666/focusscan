@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QDoubleSpinBox,
     QFrame,
@@ -13,6 +14,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QPushButton,
     QSplitter,
     QTableWidget,
     QTableWidgetItem,
@@ -22,6 +24,7 @@ from PySide6.QtWidgets import (
 
 from config import FocusScanConfig
 from models import DtcRecord, EventType, SessionEvent, TelemetrySample
+from obd.dtc import TransmissionDtcScanResult, is_transmission_dtc
 from obd.scheduler import SchedulerMetrics
 from ui.plot_helpers import DualAxisRpmVssPlot
 from ui.theme import COLORS
@@ -125,12 +128,15 @@ class TelemetryRingBuffer:
 class TelemetryView(QWidget):
     """Live telemetry dashboard: KPI cards, 3 synchronized pyqtgraph plots, DTC panel, TFT cal."""
 
+    read_trans_dtcs_requested = Signal()
+
     def __init__(self, config: FocusScanConfig, parent=None) -> None:
         super().__init__(parent)
         self.config = config
         self.buffer = TelemetryRingBuffer(capacity=1200)
         self._fault_lines: list[pg.InfiniteLine] = []
         self._dtc_keys_seen: set[tuple[str, str, str, str]] = set()
+        self._all_dtc_records: list[tuple[str, DtcRecord]] = []
         self._last_tft_c: float | None = None
         self._event_count: int = 0
 
@@ -263,9 +269,30 @@ class TelemetryView(QWidget):
         side_layout.addWidget(tft_group)
 
         # DTC snapshot table group
-        dtc_group = QGroupBox("DTCs (Modo 03 / 07 / UDS)")
+        dtc_group = QGroupBox("DTCs Transmisión (03/07/0A/UDS/KWP)")
         dtc_layout = QVBoxLayout(dtc_group)
         dtc_layout.setSpacing(6)
+
+        dtc_actions = QHBoxLayout()
+        dtc_actions.setSpacing(6)
+        self.read_trans_dtcs_button = QPushButton("Leer DTCs 4F27E")
+        self.read_trans_dtcs_button.setObjectName("CompactButton")
+        self.read_trans_dtcs_button.setEnabled(False)
+        self.read_trans_dtcs_button.setToolTip(
+            "Lee DTCs almacenados, pendientes, permanentes, UDS (19 02) y Ford KWP (18 00) "
+            "en TCM 7E1 y PCM 7E0"
+        )
+        self.read_trans_dtcs_button.clicked.connect(self.read_trans_dtcs_requested.emit)
+        dtc_actions.addWidget(self.read_trans_dtcs_button, stretch=1)
+
+        self.trans_only_checkbox = QCheckBox("Solo 4F27E")
+        self.trans_only_checkbox.setChecked(True)
+        self.trans_only_checkbox.setToolTip(
+            "Filtrar códigos de transmisión (TCM 7E1, P07xx/P08xx/P17xx, U0101)"
+        )
+        self.trans_only_checkbox.toggled.connect(self._rebuild_dtc_table)
+        dtc_actions.addWidget(self.trans_only_checkbox)
+        dtc_layout.addLayout(dtc_actions)
 
         self.events_summary_label = QLabel("Marcadores de falla: 0  |  DTCs: 0")
         self.events_summary_label.setStyleSheet(f"color: {COLORS['text_muted']}; font-weight: 700;")
@@ -325,6 +352,7 @@ class TelemetryView(QWidget):
         """Clear live buffers, fault marker lines, and DTC table for a fresh recording."""
         self.buffer.clear()
         self._dtc_keys_seen.clear()
+        self._all_dtc_records.clear()
         self._last_tft_c = None
         self._event_count = 0
         self.dtc_table.setRowCount(0)
@@ -416,18 +444,38 @@ class TelemetryView(QWidget):
             self._fault_lines.append(line)
         self._refresh_summary_label()
 
+    def set_dtc_scan_enabled(self, enabled: bool) -> None:
+        self.read_trans_dtcs_button.setEnabled(enabled)
+
     def add_dtc_records(self, trigger: str, records: list[DtcRecord]) -> None:
         """Append newly captured DTCs into the live high-contrast diagnostic table."""
+        added = False
         for rec in records:
             dedup_key = (trigger, rec.ecu_address, rec.service, rec.code)
             if dedup_key in self._dtc_keys_seen:
                 continue
             self._dtc_keys_seen.add(dedup_key)
+            self._all_dtc_records.append((trigger, rec))
+            added = True
 
+        if added:
+            self._rebuild_dtc_table()
+        else:
+            self._refresh_summary_label()
+
+    def _rebuild_dtc_table(self) -> None:
+        trans_only = self.trans_only_checkbox.isChecked()
+        self.dtc_table.setRowCount(0)
+        for _trigger, rec in self._all_dtc_records:
+            if trans_only and not is_transmission_dtc(rec.code, rec.ecu_address):
+                continue
             row = self.dtc_table.rowCount()
             self.dtc_table.insertRow(row)
             code_item = QTableWidgetItem(rec.code)
-            code_item.setForeground(pg.mkColor(COLORS["red"]))
+            color = (
+                COLORS["red"] if is_transmission_dtc(rec.code, rec.ecu_address) else COLORS["amber"]
+            )
+            code_item.setForeground(pg.mkColor(color))
             ecu_item = QTableWidgetItem(rec.ecu_address)
             svc_item = QTableWidgetItem(rec.service)
             desc_item = QTableWidgetItem(rec.description)
@@ -439,7 +487,24 @@ class TelemetryView(QWidget):
 
         self._refresh_summary_label()
 
+    def show_scan_summary(self, result: TransmissionDtcScanResult) -> None:
+        """Display explicit scan feedback (including clean 0-DTC confirmation)."""
+        ecus_txt = "/".join(result.ecus_scanned)
+        trans_cnt = len(result.transmission_records)
+        total_cnt = len(result.all_records)
+        if trans_cnt == 0 and total_cnt == 0:
+            self.events_summary_label.setText(
+                f"Escaneo {ecus_txt}: sin DTCs activos  |  Marcas: {self._event_count}"
+            )
+            self.events_summary_label.setStyleSheet(f"color: {COLORS['green']}; font-weight: 700;")
+        else:
+            self.events_summary_label.setText(
+                f"Marcas: {self._event_count}  |  4F27E: {trans_cnt} (Total: {total_cnt})"
+            )
+            self.events_summary_label.setStyleSheet(f"color: {COLORS['red']}; font-weight: 700;")
+
     def _refresh_summary_label(self) -> None:
+        self.events_summary_label.setStyleSheet(f"color: {COLORS['text_muted']}; font-weight: 700;")
         self.events_summary_label.setText(
             f"Marcadores de falla: {self._event_count}  |  DTCs: {self.dtc_table.rowCount()}"
         )

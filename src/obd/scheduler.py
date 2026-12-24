@@ -345,6 +345,24 @@ class PollingScheduler:
         dtcs = await self._execute_dtc_scan(trigger=DtcTrigger.MANUAL_FAULT, event=event)
         return event, dtcs
 
+    async def scan_dtcs_now(
+        self,
+        trigger: str = DtcTrigger.MANUAL_SCAN,
+    ) -> list[DtcRecord]:
+        """Run an on-demand TCM/PCM DTC scan atomically without disrupting live polling."""
+        if self._session_meta is None:
+            raise RuntimeError("No hay una sesión activa en PollingScheduler")
+
+        if self._running and self._loop_task is not None:
+            loop = asyncio.get_running_loop()
+            fut: asyncio.Future[list[DtcRecord]] = loop.create_future()
+            await self._priority_queue.put(
+                _PriorityDtcRequest(trigger=trigger, event=None, future=fut)
+            )
+            return await fut
+
+        return await self._execute_dtc_scan(trigger=trigger, event=None)
+
     async def _execute_dtc_scan(
         self,
         trigger: str,

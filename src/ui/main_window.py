@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
 
 from config import FocusScanConfig, ensure_user_dirs
 from models import DtcRecord, EventSource, SessionEvent, SessionMeta, TelemetrySample
+from obd.dtc import TransmissionDtcScanResult
 from obd.ecus import DetectedEcuProfile
 from obd.scheduler import SchedulerMetrics
 from storage.parquet_export import ParquetExportResult
@@ -134,6 +135,7 @@ class MainWindow(QMainWindow):
         self.controls.profile_changed.connect(self.worker.change_polling_profile)
         self.controls.ble_scan_requested.connect(self.worker.scan_ble_adapters)
         self.controls.mock_inject_fault_requested.connect(self.worker.mock_jump_to_fault)
+        self.telemetry_view.read_trans_dtcs_requested.connect(self.read_transmission_dtcs)
 
         self.worker.connection_changed.connect(self._on_connection_changed)
         self.worker.session_started.connect(self._on_session_started)
@@ -141,6 +143,7 @@ class MainWindow(QMainWindow):
         self.worker.samples_batch_ready.connect(self._on_samples_batch)
         self.worker.event_recorded.connect(self._on_event_recorded)
         self.worker.dtc_snapshot_ready.connect(self._on_dtc_snapshot)
+        self.worker.transmission_dtc_scan_completed.connect(self._on_transmission_dtc_scan)
         self.worker.ble_devices_found.connect(self.controls.populate_ble_devices)
         self.worker.error_occurred.connect(self._on_worker_error)
 
@@ -150,6 +153,7 @@ class MainWindow(QMainWindow):
 
     def _on_connection_changed(self, connected: bool, status_text: str, device_info: str) -> None:
         self.controls.set_connected_state(connected, status_text, device_info)
+        self.telemetry_view.set_dtc_scan_enabled(connected)
         self.status_bar.showMessage(f"{status_text} {device_info}".strip())
 
     def _on_start_recording(self, profile_key: str) -> None:
@@ -208,7 +212,15 @@ class MainWindow(QMainWindow):
     def _on_dtc_snapshot(self, trigger: str, records: list[DtcRecord]) -> None:
         self.telemetry_view.add_dtc_records(trigger, records)
         self.status_bar.showMessage(
-            f"Snapshot DTC ({trigger}): {len(records)} códigos capturados (Modo 03/07/UDS)"
+            f"Snapshot DTC ({trigger}): {len(records)} códigos capturados (03/07/0A/UDS/KWP)"
+        )
+
+    def _on_transmission_dtc_scan(self, result: TransmissionDtcScanResult) -> None:
+        self.telemetry_view.show_scan_summary(result)
+        ecus = "/".join(result.ecus_scanned)
+        self.status_bar.showMessage(
+            f"Lectura DTC transmisión ({ecus}): {len(result.transmission_records)} código(s) 4F27E "
+            f"({len(result.all_records)} totales)."
         )
 
     def _on_worker_error(self, message: str) -> None:
@@ -227,12 +239,17 @@ class MainWindow(QMainWindow):
                 source=EventSource.GAMEPAD,
             )
 
+    def read_transmission_dtcs(self) -> None:
+        """Read transmission DTCs on demand (TCM 7E1 + PCM 7E0) whether parked or recording."""
+        self.status_bar.showMessage("Leyendo DTCs de transmisión 4F27E en TCM (7E1) y PCM (7E0)...")
+        self.worker.read_transmission_dtcs()
+
     def trigger_fault_snapshot(
         self,
         label: str = "Falla marcada por conductor",
         source: str = EventSource.TOUCH,
     ) -> None:
-        """Fire atomic fault marker + immediate Mode 03/07/UDS DTC scan."""
+        """Fire atomic fault marker + immediate Mode 03/07/0A/UDS/KWP DTC scan."""
         if not self._is_recording:
             self.status_bar.showMessage("Inicia la grabación antes de marcar una falla")
             return

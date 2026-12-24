@@ -206,3 +206,61 @@ def test_gui_end_to_end_mock_recording_fault_button_space_and_parquet(
     assert len(pq_dtcs) == len(sql_dtcs)
 
     window.close()
+
+
+def test_gui_on_demand_transmission_dtc_scan_while_parked_and_filter(
+    qtbot,
+    tmp_path: Path,
+) -> None:
+    from models import DtcRecord, DtcTrigger
+
+    cfg = load_pid_config()
+    window = MainWindow(
+        config=cfg,
+        default_mock=True,
+        default_scenario="slip_3_loss_4",
+        steamdeck_mode=True,
+        db_path=tmp_path / "parked_dtc.sqlite",
+        exports_dir=tmp_path / "exports",
+        enable_gamepad=False,
+        mock_latency_ms=0.0,
+    )
+    qtbot.addWidget(window)
+    window.show()
+    qtbot.waitExposed(window)
+
+    assert not window.telemetry_view.read_trans_dtcs_button.isEnabled()
+
+    # Connect without starting a recording (parked vehicle)
+    with qtbot.waitSignal(window.worker.connection_changed, timeout=4000):
+        qtbot.mouseClick(window.controls.connect_button, Qt.MouseButton.LeftButton)
+    assert window.telemetry_view.read_trans_dtcs_button.isEnabled()
+
+    # Jump mock to 4th-gear loss so transmission DTCs exist, then click "Leer DTCs 4F27E"
+    window.worker.mock_jump_to_fault("loss_4")
+    with qtbot.waitSignal(window.worker.transmission_dtc_scan_completed, timeout=5000) as scan_sig:
+        qtbot.mouseClick(window.telemetry_view.read_trans_dtcs_button, Qt.MouseButton.LeftButton)
+
+    scan_res = scan_sig.args[0]
+    assert {"P0733", "P0734", "P0750"} <= {r.code for r in scan_res.transmission_records}
+    rows_before = window.telemetry_view.dtc_table.rowCount()
+    assert rows_before >= 3
+
+    # Engine-only PCM code (P0300) is hidden while "Solo 4F27E" is checked, shown when unchecked
+    engine_dtc = DtcRecord(
+        session_id="manual_scan",
+        ts_mono_ms=1000,
+        ts_utc_ms=2000,
+        trigger=DtcTrigger.MANUAL_SCAN,
+        ecu_address="7E0",
+        service="03",
+        code="P0300",
+        description="Falla de encendido aleatoria",
+    )
+    window.telemetry_view.add_dtc_records("manual_scan", [engine_dtc])
+    assert window.telemetry_view.dtc_table.rowCount() == rows_before
+
+    window.telemetry_view.trans_only_checkbox.setChecked(False)
+    assert window.telemetry_view.dtc_table.rowCount() == rows_before + 1
+
+    window.close()

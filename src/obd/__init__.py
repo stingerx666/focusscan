@@ -2,13 +2,17 @@
 
 from obd.dtc import (
     FORD_4F27E_DTC_CATALOG,
+    TransmissionDtcScanResult,
     UdsDtcEntry,
     decode_sae_dtc,
     decode_uds_status_flags,
     describe_dtc,
+    is_transmission_dtc,
+    parse_kwp_1800,
     parse_obd_mode03_07,
     parse_uds_1902,
     read_all_dtcs,
+    read_transmission_dtcs,
 )
 from obd.ecus import (
     DetectedEcuProfile,
@@ -39,15 +43,19 @@ __all__ = [
     "SchedulerMetrics",
     "SessionStartResult",
     "SignalDecoder",
+    "TransmissionDtcScanResult",
     "UdsDtcEntry",
     "autodetect_transmission_ecu",
     "decode_sae_dtc",
     "decode_uds_status_flags",
     "describe_dtc",
     "group_signals_by_header",
+    "is_transmission_dtc",
+    "parse_kwp_1800",
     "parse_obd_mode03_07",
     "parse_obd_response",
     "parse_uds_1902",
     "read_all_dtcs",
+    "read_transmission_dtcs",
     "resolve_tx_header",
 ]

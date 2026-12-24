@@ -37,6 +37,7 @@ class MockScenarioConfig:
     manual_clock: bool = False
     initial_time_s: float = 0.0
     gear_half_step_encoding: bool = True  # True: 2=1st, 4=2nd, 6=3rd, 8=4th
+    dtc_protocol: str = "uds"  # "uds" | "uds_8f_only" | "kwp_1800_only"
 
 
 @dataclass(slots=True)
@@ -153,11 +154,10 @@ class MockElm327Transport(BaseTransport):
             self._connected_at_mono = time.monotonic()
 
     def reset_live_timeline(self) -> None:
-        """Reset live demo timeline back to t=0 when a new recording session begins."""
-        if not self.config.manual_clock:
+        """Reset live demo clock to t=0 without erasing explicitly forced TCM faults."""
+        if not self.config.manual_clock and self._forced_fault_phase is None:
             self._sim_time_s = self.config.initial_time_s
             self._connected_at_mono = time.monotonic()
-            self._forced_fault_phase = None
             self._ignition_cleared_until_s = -1.0
 
     def simulate_ignition_cycle(self) -> None:
@@ -436,14 +436,14 @@ class MockElm327Transport(BaseTransport):
                 payload = bytes([0x41, 0x05, raw_ect])
                 return _format_isotp_frames(payload, pcm_rx, self._headers, self._spaces) + "\r\n>"
 
-        # Mode 03 (stored DTCs) and Mode 07 (pending DTCs)
-        if cmd in ("03", "07"):
+        # Mode 03 (stored), Mode 07 (pending), and Mode 0A (permanent DTCs)
+        if cmd in ("03", "07", "0A"):
             stored, pending, _ = self._active_dtcs()
-            dtcs = stored if cmd == "03" else pending
+            dtcs = stored if cmd in ("03", "0A") else pending
             # Only report transmission DTCs when addressing trans_ecu or broadcast 7DF
             if target not in ("7DF", trans_ecu):
                 dtcs = []
-            svc_resp = 0x43 if cmd == "03" else 0x47
+            svc_resp = {"03": 0x43, "07": 0x47, "0A": 0x4A}[cmd]
             payload = bytearray([svc_resp, len(dtcs)])
             for code in dtcs:
                 payload.extend(_encode_sae_dtc_bytes(code))
@@ -452,10 +452,17 @@ class MockElm327Transport(BaseTransport):
                 _format_isotp_frames(bytes(payload), rx_hdr, self._headers, self._spaces) + "\r\n>"
             )
 
-        # UDS Service 19 02 FF (ReadDTCInformation: reportDTCByStatusMask)
+        # UDS Service 19 02 FF / 19 02 8F (ReadDTCInformation: reportDTCByStatusMask)
         if cmd.startswith("1902"):
             if target not in ("7E0", "7E1"):
                 return "NO DATA\r\n>"
+            rx_hdr = self._rx_header_for(target)
+            if self.config.dtc_protocol == "kwp_1800_only":
+                payload = bytes([0x7F, 0x19, 0x11])  # serviceNotSupported
+                return _format_isotp_frames(payload, rx_hdr, self._headers, self._spaces) + "\r\n>"
+            if self.config.dtc_protocol == "uds_8f_only" and cmd == "1902FF":
+                payload = bytes([0x7F, 0x19, 0x12])  # subFunctionNotSupported
+                return _format_isotp_frames(payload, rx_hdr, self._headers, self._spaces) + "\r\n>"
             _, _, uds_list = self._active_dtcs()
             active = uds_list if target == trans_ecu else []
             # Response: 59 02 <availabilityMask=FF> [<dtcHi> <dtcMid> <dtcLo=00> <status>]...
@@ -463,7 +470,22 @@ class MockElm327Transport(BaseTransport):
             for code, status_byte in active:
                 dtc_2b = _encode_sae_dtc_bytes(code)
                 payload.extend([dtc_2b[0], dtc_2b[1], 0x00, status_byte])
+            return (
+                _format_isotp_frames(bytes(payload), rx_hdr, self._headers, self._spaces) + "\r\n>"
+            )
+
+        # Ford KWP2000-over-CAN Service 18 00 FF 00 (readDiagnosticTroubleCodesByStatus)
+        if cmd.startswith("1800"):
+            if target not in ("7E0", "7E1"):
+                return "NO DATA\r\n>"
             rx_hdr = self._rx_header_for(target)
+            _, _, uds_list = self._active_dtcs()
+            active = uds_list if target == trans_ecu else []
+            # Response: 58 <count> [<dtcHi> <dtcLo> <status>]...
+            payload = bytearray([0x58, len(active)])
+            for code, status_byte in active:
+                dtc_2b = _encode_sae_dtc_bytes(code)
+                payload.extend([dtc_2b[0], dtc_2b[1], status_byte])
             return (
                 _format_isotp_frames(bytes(payload), rx_hdr, self._headers, self._spaces) + "\r\n>"
             )

@@ -199,9 +199,7 @@ class ControlsBar(QFrame):
             self.scan_button.setText("Escanear BLE")
             if self.address_combo.count() == 0:
                 self.address_combo.setEditText("")
-        self.mock_fault_button.setVisible(
-            self._connected and self._recording and kind == TransportType.MOCK
-        )
+        self.mock_fault_button.setVisible(self._connected and kind == TransportType.MOCK)
 
     def _refresh_rfcomm_devices(self) -> None:
         self.scan_button.setText("Refrescar")
@@ -250,6 +248,9 @@ class ControlsBar(QFrame):
         self.transport_combo.setEnabled(not connected)
         self.scenario_combo.setEnabled(not connected)
         self.record_button.setEnabled(connected)
+        self.mock_fault_button.setVisible(
+            connected and self.current_transport_type() == TransportType.MOCK
+        )
 
         color = COLORS["green"] if connected else COLORS["text_muted"]
         label = f"{status_text.upper()}: {device_info}" if device_info else status_text.upper()
@@ -270,7 +271,7 @@ class ControlsBar(QFrame):
         self.record_button.style().polish(self.record_button)
         self.fault_button.setEnabled(recording)
         self.mock_fault_button.setVisible(
-            recording and self.current_transport_type() == TransportType.MOCK
+            self._connected and self.current_transport_type() == TransportType.MOCK
         )
 
     def set_export_enabled(self, enabled: bool) -> None:

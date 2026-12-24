@@ -163,7 +163,7 @@ def parse_obd_mode03_07(payload: bytes, expected_response_sid: int) -> list[str]
 
 
 def parse_uds_1902(payload: bytes) -> list[UdsDtcEntry]:
-    """Parse UDS 19 02 FF response (59 02 <availMask> [<hi> <mid> <ftb> <status>]...)."""
+    """Parse UDS 19 02 FF/8F response (59 02 <availMask> [<hi> <mid> <ftb> <status>]...)."""
     if len(payload) < 3 or payload[0] != 0x59 or payload[1] != 0x02:
         raise ObdProtocolError(f"Respuesta UDS 19 02 inválida: {payload.hex().upper()}")
     body = payload[3:]
@@ -186,6 +186,60 @@ def parse_uds_1902(payload: bytes) -> list[UdsDtcEntry]:
     return entries
 
 
+def parse_kwp_1800(payload: bytes) -> list[UdsDtcEntry]:
+    """Parse Ford KWP2000-over-CAN 18 00 FF 00 response (58 <count> [<hi> <lo> <status>]...)."""
+    if len(payload) < 2 or payload[0] != 0x58:
+        raise ObdProtocolError(f"Respuesta Ford KWP 18 00 inválida: {payload.hex().upper()}")
+    count = payload[1]
+    if count == 0 or len(payload) == 2:
+        return []
+    body = payload[2:]
+    entries: list[UdsDtcEntry] = []
+    max_items = min(count, len(body) // 3)
+    for item_idx in range(max_items):
+        offset = item_idx * 3
+        hi, lo, status = body[offset], body[offset + 1], body[offset + 2]
+        base = decode_sae_dtc(hi, lo)
+        if base is None:
+            continue
+        entries.append(
+            UdsDtcEntry(
+                code=base,
+                base_code=base,
+                ftb=0,
+                status_byte=status,
+                status_flags=decode_uds_status_flags(status),
+            )
+        )
+    return entries
+
+
+def is_transmission_dtc(code: str, ecu_address: str = "") -> bool:
+    """Return True if a DTC comes from TCM (7E1) or transmission/CAN fault groups."""
+    if ecu_address.strip().upper() == "7E1":
+        return True
+    base = code.strip().upper().split("-", 1)[0]
+    if base.startswith(("P07", "P08", "P09", "P17", "P18", "P19", "P27", "P28")):
+        return True
+    return base in {"U0073", "U0100", "U0101", "U0401", "U0402"}
+
+
+@dataclass(slots=True)
+class TransmissionDtcScanResult:
+    all_records: list[DtcRecord]
+    transmission_records: list[DtcRecord]
+    ecus_scanned: list[str]
+    protocols_responded: list[str]
+
+
+def _rx_filter_for_ecu(ecu_addr: str) -> str | None:
+    if ecu_addr == "7E0":
+        return "7E8"
+    if ecu_addr == "7E1":
+        return "7E9"
+    return None
+
+
 async def read_all_dtcs(
     client: Elm327Client,
     session_id: str,
@@ -194,23 +248,51 @@ async def read_all_dtcs(
     ecus: tuple[str, ...] = ("7E0", "7E1"),
     timeout: float = 2.0,
 ) -> list[DtcRecord]:
-    """Read Mode 03, Mode 07, and UDS 19 02 FF across PCM (7E0) and TCM (7E1) safely.
+    """Read Mode 03/07/0A, UDS 19 02 FF (8F fallback), and Ford KWP 18 00 FF 00 across PCM/TCM.
 
-    Always restores the previously active CAN header so live polling can resume cleanly.
+    Always restores the previously active CAN header and RX filter so live polling resumes cleanly.
     """
+    result = await read_transmission_dtcs(
+        client=client,
+        session_id=session_id,
+        trigger=trigger,
+        event_id=event_id,
+        ecus=ecus,
+        timeout=timeout,
+    )
+    return result.all_records
+
+
+async def read_transmission_dtcs(
+    client: Elm327Client,
+    session_id: str,
+    trigger: str,
+    event_id: str | None = None,
+    ecus: tuple[str, ...] = ("7E1", "7E0"),
+    timeout: float = 2.0,
+) -> TransmissionDtcScanResult:
+    """Scan TCM (7E1) and PCM (7E0) across OBD2 (03/07/0A), UDS (19 02 FF/8F), and Ford KWP (18)."""
     previous_header = client.current_tx_header
     records: list[DtcRecord] = []
+    ecus_scanned: list[str] = []
+    protocols_responded: set[str] = set()
 
     try:
         for ecu in ecus:
             ecu_addr = ecu.strip().upper().zfill(3)
+            ecus_scanned.append(ecu_addr)
+            rx_filter = _rx_filter_for_ecu(ecu_addr)
+            await client.set_header(
+                ecu_addr, rx_filter=rx_filter, use_rx_filter=rx_filter is not None
+            )
 
-            # Mode 03 (Stored) and Mode 07 (Pending)
-            for cmd, resp_sid in (("03", 0x43), ("07", 0x47)):
+            # Standard OBD2: Mode 03 (Stored), Mode 07 (Pending), Mode 0A (Permanent)
+            for cmd, resp_sid in (("03", 0x43), ("07", 0x47), ("0A", 0x4A)):
                 try:
-                    raw = await client.request_raw(cmd, tx_header=ecu_addr, timeout=timeout)
+                    raw = await client.request_raw(cmd, timeout=timeout)
                     payload = parse_obd_response(raw)
                     codes = parse_obd_mode03_07(payload, expected_response_sid=resp_sid)
+                    protocols_responded.add(f"{ecu_addr}:{cmd}")
                     ts_mono, ts_utc = now_timestamps()
                     for code in codes:
                         records.append(
@@ -231,36 +313,78 @@ async def read_all_dtcs(
                 except (ObdProtocolError, TransportError):
                     continue
 
-            # UDS 19 02 FF (ReadDTCInformation: reportDTCByStatusMask)
-            try:
-                raw = await client.request_raw("1902FF", tx_header=ecu_addr, timeout=timeout)
-                payload = parse_obd_response(raw)
-                uds_entries = parse_uds_1902(payload)
-                ts_mono, ts_utc = now_timestamps()
-                for entry in uds_entries:
-                    flags_txt = ", ".join(entry.status_flags)
-                    desc = describe_dtc(entry.base_code)
-                    if flags_txt:
-                        desc = f"{desc} [{flags_txt}]"
-                    records.append(
-                        DtcRecord(
-                            session_id=session_id,
-                            event_id=event_id,
-                            ts_mono_ms=ts_mono,
-                            ts_utc_ms=ts_utc,
-                            trigger=trigger,
-                            ecu_address=ecu_addr,
-                            service="1902FF",
-                            code=entry.code,
-                            status_byte=entry.status_byte,
-                            raw_hex=payload.hex().upper(),
-                            description=desc,
+            # UDS 19 02 FF (with automatic fallback to 19 02 8F for stricter Ford strategies)
+            uds_ok = False
+            for uds_cmd in ("1902FF", "19028F"):
+                try:
+                    raw = await client.request_raw(uds_cmd, timeout=timeout)
+                    payload = parse_obd_response(raw)
+                    uds_entries = parse_uds_1902(payload)
+                    uds_ok = True
+                    protocols_responded.add(f"{ecu_addr}:{uds_cmd}")
+                    ts_mono, ts_utc = now_timestamps()
+                    for entry in uds_entries:
+                        flags_txt = ", ".join(entry.status_flags)
+                        desc = describe_dtc(entry.base_code)
+                        if flags_txt:
+                            desc = f"{desc} [{flags_txt}]"
+                        records.append(
+                            DtcRecord(
+                                session_id=session_id,
+                                event_id=event_id,
+                                ts_mono_ms=ts_mono,
+                                ts_utc_ms=ts_utc,
+                                trigger=trigger,
+                                ecu_address=ecu_addr,
+                                service=uds_cmd,
+                                code=entry.code,
+                                status_byte=entry.status_byte,
+                                raw_hex=payload.hex().upper(),
+                                description=desc,
+                            )
                         )
-                    )
-            except (ObdProtocolError, TransportError):
-                continue
+                    break
+                except (ObdProtocolError, TransportError):
+                    continue
+
+            # Fallback for older Ford Focus Mk2/Mk2.5 KWP2000-over-CAN modules (Service 18 00 FF 00)
+            if not uds_ok:
+                try:
+                    raw = await client.request_raw("1800FF00", timeout=timeout)
+                    payload = parse_obd_response(raw)
+                    kwp_entries = parse_kwp_1800(payload)
+                    protocols_responded.add(f"{ecu_addr}:1800FF00")
+                    ts_mono, ts_utc = now_timestamps()
+                    for entry in kwp_entries:
+                        flags_txt = ", ".join(entry.status_flags)
+                        desc = describe_dtc(entry.base_code)
+                        if flags_txt:
+                            desc = f"{desc} [{flags_txt}]"
+                        records.append(
+                            DtcRecord(
+                                session_id=session_id,
+                                event_id=event_id,
+                                ts_mono_ms=ts_mono,
+                                ts_utc_ms=ts_utc,
+                                trigger=trigger,
+                                ecu_address=ecu_addr,
+                                service="1800FF00",
+                                code=entry.code,
+                                status_byte=entry.status_byte,
+                                raw_hex=payload.hex().upper(),
+                                description=desc,
+                            )
+                        )
+                except (ObdProtocolError, TransportError):
+                    continue
     finally:
         with contextlib.suppress(Exception):
-            await client.set_header(previous_header)
+            await client.set_header(previous_header, rx_filter=None, use_rx_filter=True)
 
-    return records
+    trans_only = [r for r in records if is_transmission_dtc(r.code, r.ecu_address)]
+    return TransmissionDtcScanResult(
+        all_records=records,
+        transmission_records=trans_only,
+        ecus_scanned=ecus_scanned,
+        protocols_responded=sorted(protocols_responded),
+    )
