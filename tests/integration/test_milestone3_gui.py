@@ -48,6 +48,32 @@ def test_telemetry_ring_buffer_wraparound() -> None:
     assert list(arr["rpm"]) == [1200.0, 1300.0, 1400.0, 1500.0]
 
 
+def test_dual_axis_rpm_vss_plot_ranges_and_gear_markers(qtbot) -> None:
+    import numpy as np
+
+    from ui.plot_helpers import DualAxisRpmVssPlot
+
+    plot = DualAxisRpmVssPlot()
+    qtbot.addWidget(plot)
+    plot.show()
+    qtbot.waitExposed(plot)
+
+    t = np.array([0.0, 1.0, 2.0, 3.0, 4.0])
+    rpm = np.array([850.0, 2400.0, np.nan, 3100.0, 3800.0])
+    vss = np.array([10.0, 30.0, 50.0, 70.0, 92.0])
+    gear = np.array([1.0, 2.0, 3.0, 3.0, 4.0])
+    plot.update_series(t, rpm, vss, gear)
+
+    y_rpm_min, y_rpm_max = plot.viewRange()[1]
+    y_vss_min, y_vss_max = plot.vss_viewbox.viewRange()[1]
+    assert y_rpm_min >= -1.0
+    assert y_rpm_max >= 4000.0
+    assert y_vss_min >= -1.0
+    assert y_vss_max >= 100.0
+    assert len(plot._gear_items) == 4
+    plot.close()
+
+
 def test_steamdeck_1280x800_layout_and_touch_controls(qtbot, tmp_path: Path) -> None:
     cfg = load_pid_config()
     window = MainWindow(

@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
 from config import FocusScanConfig
 from models import DtcRecord, EventType, SessionEvent, TelemetrySample
 from obd.scheduler import SchedulerMetrics
+from ui.plot_helpers import DualAxisRpmVssPlot
 from ui.theme import COLORS
 
 
@@ -170,32 +171,34 @@ class TelemetryView(QWidget):
         plots_layout.setContentsMargins(0, 0, 0, 0)
         plots_layout.setSpacing(6)
 
-        # Plot 1: RPM + VSS (scaled cleanly with dual legend)
-        self.plot_rpm_vss = pg.PlotWidget()
-        self.plot_rpm_vss.showGrid(x=True, y=True, alpha=0.25)
-        self.plot_rpm_vss.setLabel("left", "RPM / VSS×30")
-        self.plot_rpm_vss.addLegend(offset=(8, 4))
-        self.curve_rpm = self.plot_rpm_vss.plot(pen=pg.mkPen(COLORS["cyan"], width=2), name="RPM")
-        self.curve_vss = self.plot_rpm_vss.plot(
-            pen=pg.mkPen(COLORS["green"], width=2), name="VSS (×30)"
-        )
-        self.curve_gear = self.plot_rpm_vss.plot(
-            pen=pg.mkPen(COLORS["amber"], width=2, style=Qt.PenStyle.DashLine),
-            name="Marcha (×500)",
-        )
-        plots_layout.addWidget(self.plot_rpm_vss, stretch=3)
+        # Plot 1: True dual-axis RPM (left, cyan) + VSS km/h (right, green) + gear shift markers
+        self.plot_rpm_vss = DualAxisRpmVssPlot()
+        self.curve_rpm = self.plot_rpm_vss.curve_rpm
+        self.curve_vss = self.plot_rpm_vss.curve_vss
+        plots_layout.addWidget(self.plot_rpm_vss, stretch=4)
 
         # Plot 2: RPM/VSS Ratio + 4F27E gear reference bands + TPS
         self.plot_ratio = pg.PlotWidget()
         self.plot_ratio.showGrid(x=True, y=True, alpha=0.25)
+        self.plot_ratio.setClipToView(True)
         self.plot_ratio.setLabel("left", "RPM/VSS & TPS%")
-        self.plot_ratio.addLegend(offset=(8, 4))
+        self.plot_ratio.getAxis("left").setWidth(56)
+        self.plot_ratio.showAxis("right")
+        self.plot_ratio.getAxis("right").setStyle(showValues=False)
+        self.plot_ratio.getAxis("right").setWidth(52)
+        self.plot_ratio.addLegend(
+            offset=(8, 4),
+            colCount=2,
+            horSpacing=14,
+            brush=pg.mkBrush(11, 15, 20, 185),
+            pen=pg.mkPen(COLORS["border"], width=1),
+        )
         self.plot_ratio.setXLink(self.plot_rpm_vss)
         self.curve_ratio = self.plot_ratio.plot(
-            pen=pg.mkPen(COLORS["violet"], width=2.5), name="RPM/VSS"
+            pen=pg.mkPen(COLORS["violet"], width=2.4), name="RPM/VSS", connect="finite"
         )
         self.curve_tps = self.plot_ratio.plot(
-            pen=pg.mkPen(COLORS["amber"], width=1.8), name="TPS (%)"
+            pen=pg.mkPen(COLORS["amber"], width=1.8), name="TPS (%)", connect="finite"
         )
         self._add_gear_ratio_reference_lines()
         plots_layout.addWidget(self.plot_ratio, stretch=3)
@@ -203,12 +206,27 @@ class TelemetryView(QWidget):
         # Plot 3: TFT & ECT thermal trend
         self.plot_temps = pg.PlotWidget()
         self.plot_temps.showGrid(x=True, y=True, alpha=0.25)
+        self.plot_temps.setClipToView(True)
         self.plot_temps.setLabel("left", "Temp (°C)")
         self.plot_temps.setLabel("bottom", "Tiempo de sesión (s)")
-        self.plot_temps.addLegend(offset=(8, 4))
+        self.plot_temps.getAxis("left").setWidth(56)
+        self.plot_temps.showAxis("right")
+        self.plot_temps.getAxis("right").setStyle(showValues=False)
+        self.plot_temps.getAxis("right").setWidth(52)
+        self.plot_temps.addLegend(
+            offset=(8, 4),
+            colCount=2,
+            horSpacing=14,
+            brush=pg.mkBrush(11, 15, 20, 185),
+            pen=pg.mkPen(COLORS["border"], width=1),
+        )
         self.plot_temps.setXLink(self.plot_rpm_vss)
-        self.curve_tft = self.plot_temps.plot(pen=pg.mkPen(COLORS["amber"], width=2.2), name="TFT")
-        self.curve_ect = self.plot_temps.plot(pen=pg.mkPen(COLORS["blue"], width=1.8), name="ECT")
+        self.curve_tft = self.plot_temps.plot(
+            pen=pg.mkPen(COLORS["amber"], width=2.2), name="TFT", connect="finite"
+        )
+        self.curve_ect = self.plot_temps.plot(
+            pen=pg.mkPen(COLORS["blue"], width=1.8), name="ECT", connect="finite"
+        )
         plots_layout.addWidget(self.plot_temps, stretch=2)
 
         splitter.addWidget(plots_container)
@@ -245,7 +263,7 @@ class TelemetryView(QWidget):
         side_layout.addWidget(tft_group)
 
         # DTC snapshot table group
-        dtc_group = QGroupBox("DTCs capturados (Modo 03 / 07 / UDS 19 02 FF)")
+        dtc_group = QGroupBox("DTCs (Modo 03 / 07 / UDS)")
         dtc_layout = QVBoxLayout(dtc_group)
         dtc_layout.setSpacing(6)
 
@@ -282,7 +300,7 @@ class TelemetryView(QWidget):
                 angle=0,
                 pen=pg.mkPen(gear_colors[gear], width=1, style=Qt.PenStyle.DotLine),
                 label=f"{gear}.ª ({nominal:.0f})",
-                labelOpts={"position": 0.06, "color": gear_colors[gear]},
+                labelOpts={"position": 0.96, "color": gear_colors[gear]},
             )
             self.plot_ratio.addItem(line)
 
@@ -317,16 +335,17 @@ class TelemetryView(QWidget):
                 plot.removeItem(line)
         self._fault_lines.clear()
 
+        self.plot_rpm_vss.clear_curves()
         for curve in (
-            self.curve_rpm,
-            self.curve_vss,
-            self.curve_gear,
             self.curve_ratio,
             self.curve_tps,
             self.curve_tft,
             self.curve_ect,
         ):
             curve.setData([], [])
+        self.plot_rpm_vss.setXRange(0.0, 10.0, padding=0.02)
+        self.plot_ratio.enableAutoRange(axis="y", enable=True)
+        self.plot_temps.enableAutoRange(axis="y", enable=True)
 
     def ingest_samples(self, samples: list[TelemetrySample], metrics: SchedulerMetrics) -> None:
         """Append batched samples from AcquisitionWorker and refresh KPIs + plots."""
@@ -365,9 +384,7 @@ class TelemetryView(QWidget):
         # Update pyqtgraph curves from ring buffer
         arr = self.buffer.arrays()
         t = arr["t"]
-        self.curve_rpm.setData(t, arr["rpm"])
-        self.curve_vss.setData(t, arr["vss"] * 30.0)
-        self.curve_gear.setData(t, arr["gear"] * 500.0)
+        self.plot_rpm_vss.update_series(t, arr["rpm"], arr["vss"], arr["gear"])
         self.curve_ratio.setData(t, arr["ratio"])
         self.curve_tps.setData(t, arr["tps"])
 
@@ -377,6 +394,14 @@ class TelemetryView(QWidget):
         else:
             self.curve_tft.setData(t, arr["tft"])
             self.curve_ect.setData(t, arr["ect"])
+
+        # Smooth live sliding X-window (last 60s) keeping RPM & linked plots framed cleanly
+        if t.size:
+            t_end = float(t[-1])
+            t_start = max(0.0, t_end - 60.0)
+            x_max = max(t_start + 10.0, t_end + 0.5)
+            self.plot_rpm_vss.setXRange(t_start, x_max, padding=0.01)
+            self.plot_rpm_vss._sync_vss_viewbox()
 
     def add_event_marker(self, event: SessionEvent) -> None:
         """Draw synchronized vertical marker on all plots when driver marks a fault."""

@@ -31,6 +31,7 @@ from config import FocusScanConfig
 from models import EventType, TelemetrySample
 from storage.parquet_export import load_session_from_parquet
 from storage.reader import SessionSummary, StorageReader
+from ui.plot_helpers import DualAxisRpmVssPlot
 from ui.theme import COLORS
 
 
@@ -202,41 +203,58 @@ class AnalysisView(QWidget):
         plots_layout.setContentsMargins(0, 0, 0, 0)
         plots_layout.setSpacing(6)
 
-        self.plot_rpm_vss = pg.PlotWidget()
-        self.plot_rpm_vss.showGrid(x=True, y=True, alpha=0.25)
-        self.plot_rpm_vss.setLabel("left", "RPM / VSS×30")
-        self.plot_rpm_vss.addLegend(offset=(8, 4))
-        self.curve_rpm = self.plot_rpm_vss.plot(pen=pg.mkPen(COLORS["cyan"], width=2), name="RPM")
-        self.curve_vss = self.plot_rpm_vss.plot(
-            pen=pg.mkPen(COLORS["green"], width=2), name="VSS (×30)"
-        )
-        self.curve_gear = self.plot_rpm_vss.plot(
-            pen=pg.mkPen(COLORS["amber"], width=2, style=Qt.PenStyle.DashLine),
-            name="Marcha (×500)",
-        )
-        plots_layout.addWidget(self.plot_rpm_vss, stretch=3)
+        self.plot_rpm_vss = DualAxisRpmVssPlot()
+        self.curve_rpm = self.plot_rpm_vss.curve_rpm
+        self.curve_vss = self.plot_rpm_vss.curve_vss
+        plots_layout.addWidget(self.plot_rpm_vss, stretch=4)
 
         self.plot_ratio = pg.PlotWidget()
         self.plot_ratio.showGrid(x=True, y=True, alpha=0.25)
+        self.plot_ratio.setClipToView(True)
         self.plot_ratio.setLabel("left", "RPM/VSS & TPS%")
-        self.plot_ratio.addLegend(offset=(8, 4))
+        self.plot_ratio.getAxis("left").setWidth(56)
+        self.plot_ratio.showAxis("right")
+        self.plot_ratio.getAxis("right").setStyle(showValues=False)
+        self.plot_ratio.getAxis("right").setWidth(52)
+        self.plot_ratio.addLegend(
+            offset=(8, 4),
+            colCount=2,
+            horSpacing=14,
+            brush=pg.mkBrush(11, 15, 20, 185),
+            pen=pg.mkPen(COLORS["border"], width=1),
+        )
         self.plot_ratio.setXLink(self.plot_rpm_vss)
         self.curve_ratio = self.plot_ratio.plot(
-            pen=pg.mkPen(COLORS["violet"], width=2.4), name="RPM/VSS"
+            pen=pg.mkPen(COLORS["violet"], width=2.4), name="RPM/VSS", connect="finite"
         )
         self.curve_tps = self.plot_ratio.plot(
-            pen=pg.mkPen(COLORS["amber"], width=1.6), name="TPS (%)"
+            pen=pg.mkPen(COLORS["amber"], width=1.6), name="TPS (%)", connect="finite"
         )
         plots_layout.addWidget(self.plot_ratio, stretch=3)
 
         self.plot_temps = pg.PlotWidget()
         self.plot_temps.showGrid(x=True, y=True, alpha=0.25)
+        self.plot_temps.setClipToView(True)
         self.plot_temps.setLabel("left", "Temp (°C)")
         self.plot_temps.setLabel("bottom", "Tiempo de sesión (s)")
-        self.plot_temps.addLegend(offset=(8, 4))
+        self.plot_temps.getAxis("left").setWidth(56)
+        self.plot_temps.showAxis("right")
+        self.plot_temps.getAxis("right").setStyle(showValues=False)
+        self.plot_temps.getAxis("right").setWidth(52)
+        self.plot_temps.addLegend(
+            offset=(8, 4),
+            colCount=2,
+            horSpacing=14,
+            brush=pg.mkBrush(11, 15, 20, 185),
+            pen=pg.mkPen(COLORS["border"], width=1),
+        )
         self.plot_temps.setXLink(self.plot_rpm_vss)
-        self.curve_tft = self.plot_temps.plot(pen=pg.mkPen(COLORS["amber"], width=2.2), name="TFT")
-        self.curve_ect = self.plot_temps.plot(pen=pg.mkPen(COLORS["blue"], width=1.8), name="ECT")
+        self.curve_tft = self.plot_temps.plot(
+            pen=pg.mkPen(COLORS["amber"], width=2.2), name="TFT", connect="finite"
+        )
+        self.curve_ect = self.plot_temps.plot(
+            pen=pg.mkPen(COLORS["blue"], width=1.8), name="ECT", connect="finite"
+        )
         plots_layout.addWidget(self.plot_temps, stretch=2)
 
         splitter.addWidget(plots_widget)
@@ -247,7 +265,7 @@ class AnalysisView(QWidget):
         side_layout.setContentsMargins(0, 0, 0, 0)
         side_layout.setSpacing(6)
 
-        findings_group = QGroupBox("Anomalías, Eventos y DTCs (clic centra ±15 s)")
+        findings_group = QGroupBox("Hallazgos y DTCs (clic ±15 s)")
         fg_layout = QVBoxLayout(findings_group)
         fg_layout.setSpacing(6)
 
@@ -273,8 +291,9 @@ class AnalysisView(QWidget):
 
         side_layout.addWidget(findings_group, stretch=1)
         splitter.addWidget(side_widget)
-        splitter.setStretchFactor(0, 68)
-        splitter.setStretchFactor(1, 32)
+        splitter.setStretchFactor(0, 66)
+        splitter.setStretchFactor(1, 34)
+        splitter.setSizes([820, 420])
         root.addWidget(splitter, stretch=1)
 
         self.refresh_sessions()
@@ -429,9 +448,7 @@ class AnalysisView(QWidget):
             self._add_overlay(self.plot_ratio, region)
 
         # Plot telemetry curves
-        self.curve_rpm.setData(t, rpm)
-        self.curve_vss.setData(t, vss * 30.0)
-        self.curve_gear.setData(t, gear * 500.0)
+        self.plot_rpm_vss.update_series(t, rpm, vss, gear)
         self.curve_ratio.setData(t, ratio)
         self.curve_tps.setData(t, tps)
         self.curve_tft.setData(t, tft)
@@ -556,12 +573,14 @@ class AnalysisView(QWidget):
         x_min = max(0.0, time_s - half_window_s)
         x_max = time_s + half_window_s
         self.plot_rpm_vss.setXRange(x_min, x_max, padding=0.02)
+        self.plot_rpm_vss._sync_vss_viewbox()
 
     def reset_zoom(self) -> None:
         if self._current_analysis is None:
             return
         dur = max(1.0, self._current_analysis.duration_s)
         self.plot_rpm_vss.setXRange(0.0, dur, padding=0.02)
+        self.plot_rpm_vss._sync_vss_viewbox()
 
     def export_current_report(self) -> None:
         if self._current_analysis is None:

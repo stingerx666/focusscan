@@ -149,6 +149,16 @@ class MockElm327Transport(BaseTransport):
     def set_time(self, sim_time_s: float) -> None:
         """Jump simulated driving timeline to an exact timestamp in seconds."""
         self._sim_time_s = max(0.0, sim_time_s)
+        if not self.config.manual_clock:
+            self._connected_at_mono = time.monotonic()
+
+    def reset_live_timeline(self) -> None:
+        """Reset live demo timeline back to t=0 when a new recording session begins."""
+        if not self.config.manual_clock:
+            self._sim_time_s = self.config.initial_time_s
+            self._connected_at_mono = time.monotonic()
+            self._forced_fault_phase = None
+            self._ignition_cleared_until_s = -1.0
 
     def simulate_ignition_cycle(self) -> None:
         """Reset latched 4th-gear limp state temporarily as seen after key-off/key-on."""
@@ -168,14 +178,20 @@ class MockElm327Transport(BaseTransport):
 
     def get_current_state(self) -> Simulated4F27EState:
         """Compute deterministic Focus Mk2.5 4F27E telemetry at current simulated time."""
-        t = self.current_sim_time_s()
+        t_raw = self.current_sim_time_s()
+        # In live demo mode, cycle every 48s (pull 1->4 + decel) so RPM never flatlines
+        if not self.config.manual_clock and self._forced_fault_phase is None:
+            t = t_raw % 48.0
+        else:
+            t = t_raw
+
         in_fault_scenario = (
-            self.config.scenario == "slip_3_loss_4" and t >= self._ignition_cleared_until_s
+            self.config.scenario == "slip_3_loss_4" and t_raw >= self._ignition_cleared_until_s
         )
 
         # Thermal warm-up: ECT stabilizes near 90°C, TFT climbs from 68°C to ~95°C during slip
-        ect_c = min(91.0, 74.0 + t * 0.55)
-        tft_c = min(98.0, 68.0 + t * 0.85)
+        ect_c = min(91.0, 74.0 + t_raw * 0.55)
+        tft_c = min(98.0, 68.0 + t_raw * 0.85)
 
         if t < 8.0:
             gear = 1
@@ -195,12 +211,27 @@ class MockElm327Transport(BaseTransport):
             tps = 28.0
             load = 50.0
             phase = "slip_3" if (in_fault_scenario and t >= 20.0) else "normal"
-        else:
+        elif t < 38.0 or self.config.manual_clock:
             gear = 4
             vss = min(96.0, 78.0 + (t - 28.0) * 1.4)
             tps = 22.0
             load = 40.0
             phase = "loss_4" if in_fault_scenario else "normal"
+        else:
+            # Smooth coast/braking deceleration back to 1st gear in live looping demo (38s..48s)
+            decel_frac = (t - 38.0) / 10.0
+            vss = max(8.0, 92.0 - decel_frac * 84.0)
+            tps = 6.0
+            load = 18.0
+            phase = "normal"
+            if vss >= 65.0:
+                gear = 4
+            elif vss >= 40.0:
+                gear = 3
+            elif vss >= 20.0:
+                gear = 2
+            else:
+                gear = 1
 
         if self._forced_fault_phase is not None:
             phase = self._forced_fault_phase
@@ -320,6 +351,7 @@ class MockElm327Transport(BaseTransport):
             self._headers = False
             self._tx_header = "7DF"
             self._rx_filter = None
+            self.reset_live_timeline()
             return f"\r\n{self.config.adapter_id}\r\n>"
         if cmd == "ATI":
             return f"{self.config.adapter_id}\r\n>"
