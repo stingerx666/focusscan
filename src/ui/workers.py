@@ -8,7 +8,7 @@ import threading
 from dataclasses import dataclass
 from pathlib import Path
 
-from PySide6.QtCore import QThread, Signal
+from PySide6.QtCore import QObject, QThread, Signal
 
 from config import FocusScanConfig
 from models import (
@@ -380,6 +380,13 @@ class AcquisitionWorker(QThread):
             elif phase == "ignition_cycle":
                 self._transport.simulate_ignition_cycle()
 
+    def flush_storage_sync(self, timeout: float = 2.0) -> None:
+        """Flush buffered SQLite WAL writes (safe to call from background export thread)."""
+        writer = self._writer
+        if writer is not None and writer.is_running:
+            with contextlib.suppress(Exception):
+                writer.flush(timeout=timeout)
+
     def shutdown(self, timeout_ms: int = 4000) -> None:
         """Stop polling, close SQLite WAL, disconnect Bluetooth, and terminate worker QThread."""
         if self._loop is not None and not self._loop.is_closed():
@@ -396,8 +403,12 @@ class AcquisitionWorker(QThread):
         await self._disconnect_transport_coro(emit_signal=False)
 
 
-class ParquetExportWorker(QThread):
-    """Background worker for Apache Parquet export so the Qt UI thread never freezes."""
+class ParquetExportWorker(QObject):
+    """Non-blocking Parquet export worker backed by a standard daemon Python thread.
+
+    Using QObject + threading.Thread avoids Qt QThread premature-destruction aborts and
+    runs pyarrow C++ I/O cleanly off the Qt GUI thread.
+    """
 
     export_finished = Signal(object)  # ParquetExportResult
     export_failed = Signal(str)
@@ -407,15 +418,38 @@ class ParquetExportWorker(QThread):
         db_path: Path,
         session_id: str,
         output_dir: Path,
+        flush_callback=None,
         parent=None,
     ) -> None:
         super().__init__(parent)
         self.db_path = db_path
         self.session_id = session_id
         self.output_dir = output_dir
+        self._flush_callback = flush_callback
+        self._thread: threading.Thread | None = None
 
-    def run(self) -> None:
+    def isRunning(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    def wait(self, timeout_ms: int = 3000) -> bool:
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=timeout_ms / 1000.0)
+        return not self.isRunning()
+
+    def start(self) -> None:
+        if self.isRunning():
+            return
+        self._thread = threading.Thread(
+            target=self._run,
+            name="focusscan-parquet-export",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def _run(self) -> None:
         try:
+            if self._flush_callback is not None:
+                self._flush_callback()
             result: ParquetExportResult = export_session_to_parquet(
                 db_path=self.db_path,
                 session_id=self.session_id,

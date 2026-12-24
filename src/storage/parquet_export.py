@@ -140,6 +140,28 @@ def _dtcs_to_table(dtcs: list[DtcRecord], meta: SessionMeta) -> pa.Table:
     return pa.Table.from_pydict(data, schema=schema)
 
 
+def _write_parquet_atomic(table: pa.Table, target_path: Path, compression: str) -> None:
+    """Write Parquet table atomically with safe codec fallback for all Linux builds."""
+    tmp_path = target_path.with_suffix(target_path.suffix + ".tmp")
+    codecs = [compression]
+    for fallback in ("snappy", "none"):
+        if fallback not in codecs:
+            codecs.append(fallback)
+
+    last_exc: Exception | None = None
+    for codec in codecs:
+        try:
+            pq.write_table(table, tmp_path, compression=codec)
+            tmp_path.replace(target_path)
+            return
+        except Exception as exc:
+            last_exc = exc
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+    assert last_exc is not None
+    raise last_exc
+
+
 def export_session_to_parquet(
     db_path: Path | str,
     session_id: str,
@@ -163,9 +185,9 @@ def export_session_to_parquet(
     events_path = out_dir / f"{prefix}_events.parquet"
     dtcs_path = out_dir / f"{prefix}_dtcs.parquet"
 
-    pq.write_table(_samples_to_table(samples, meta), samples_path, compression=compression)
-    pq.write_table(_events_to_table(events, meta), events_path, compression=compression)
-    pq.write_table(_dtcs_to_table(dtcs, meta), dtcs_path, compression=compression)
+    _write_parquet_atomic(_samples_to_table(samples, meta), samples_path, compression)
+    _write_parquet_atomic(_events_to_table(events, meta), events_path, compression)
+    _write_parquet_atomic(_dtcs_to_table(dtcs, meta), dtcs_path, compression)
 
     return ParquetExportResult(
         session_id=session_id,
@@ -184,7 +206,7 @@ def load_session_from_parquet(
 ) -> tuple[SessionMeta, list[TelemetrySample], list[SessionEvent], list[DtcRecord]]:
     """Reload a previously exported FocusScan Parquet session bundle."""
     s_path = Path(samples_path).expanduser()
-    samples_table = pq.read_table(s_path)
+    samples_table = pq.read_table(s_path, use_threads=False)
     raw_meta = (samples_table.schema.metadata or {}).get(META_KEY)
     if raw_meta is None:
         raise ValueError(f"El archivo Parquet {s_path} no contiene metadatos de sesión FocusScan")
@@ -201,8 +223,13 @@ def load_session_from_parquet(
         events_path = s_path.with_name(f"{base}_events.parquet")
         dtcs_path = s_path.with_name(f"{base}_dtcs.parquet")
         if events_path.is_file():
-            events = [SessionEvent(**row) for row in pq.read_table(events_path).to_pylist()]
+            events = [
+                SessionEvent(**row)
+                for row in pq.read_table(events_path, use_threads=False).to_pylist()
+            ]
         if dtcs_path.is_file():
-            dtcs = [DtcRecord(**row) for row in pq.read_table(dtcs_path).to_pylist()]
+            dtcs = [
+                DtcRecord(**row) for row in pq.read_table(dtcs_path, use_threads=False).to_pylist()
+            ]
 
     return meta, samples, events, dtcs

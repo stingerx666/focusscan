@@ -117,7 +117,7 @@ class ControlsBar(QFrame):
         self.export_button = QPushButton("Parquet")
         self.export_button.setMinimumWidth(115)
         self.export_button.setEnabled(False)
-        self.export_button.clicked.connect(self.export_parquet_requested.emit)
+        self.export_button.clicked.connect(self.export_parquet_requested)
         top_row.addWidget(self.export_button)
 
         root.addLayout(top_row)
@@ -130,7 +130,7 @@ class ControlsBar(QFrame):
         self.fault_button.setObjectName("FaultButton")
         self.fault_button.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.fault_button.setEnabled(False)
-        self.fault_button.clicked.connect(self.fault_snapshot_requested.emit)
+        self.fault_button.clicked.connect(self.fault_snapshot_requested)
         action_row.addWidget(self.fault_button, stretch=5)
 
         # Interactive Mock shortcut to jump straight to 4th-gear loss while testing UI

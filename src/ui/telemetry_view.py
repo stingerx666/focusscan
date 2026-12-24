@@ -282,7 +282,7 @@ class TelemetryView(QWidget):
             "Lee DTCs almacenados, pendientes, permanentes, UDS (19 02) y Ford KWP (18 00) "
             "en TCM 7E1 y PCM 7E0"
         )
-        self.read_trans_dtcs_button.clicked.connect(self.read_trans_dtcs_requested.emit)
+        self.read_trans_dtcs_button.clicked.connect(self.read_trans_dtcs_requested)
         dtc_actions.addWidget(self.read_trans_dtcs_button, stretch=1)
 
         self.trans_only_checkbox = QCheckBox("Solo 4F27E")

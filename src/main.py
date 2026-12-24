@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
+import faulthandler
 import sys
 from pathlib import Path
+from typing import TextIO
 
-from config import load_pid_config
+from config import ensure_user_dirs, load_pid_config
+
+_CRASH_LOG_HANDLE: TextIO | None = None
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -44,7 +49,19 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _install_crash_handler() -> None:
+    """Enable Python faulthandler to stderr and ~/.local/share/focusscan/crash.log."""
+    global _CRASH_LOG_HANDLE
+    faulthandler.enable(all_threads=True)
+    with contextlib.suppress(OSError):
+        _, sessions_dir, _ = ensure_user_dirs()
+        crash_log = sessions_dir.parent / "crash.log"
+        _CRASH_LOG_HANDLE = crash_log.open("a", encoding="utf-8")
+        faulthandler.enable(file=_CRASH_LOG_HANDLE, all_threads=True)
+
+
 def main(argv: list[str] | None = None) -> int:
+    _install_crash_handler()
     parser = build_parser()
     args = parser.parse_args(argv)
 

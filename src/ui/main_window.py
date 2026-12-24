@@ -258,28 +258,36 @@ class MainWindow(QMainWindow):
 
     def export_last_session_to_parquet(self) -> None:
         """Export latest recorded SQLite WAL session to Apache Parquet off the Qt thread."""
-        session_id = self.worker.last_session_id
-        db_path = self.worker.last_db_path or self.db_path
-        if not session_id or not db_path.is_file():
-            self.status_bar.showMessage("No hay sesión grabada disponible para exportar")
-            return
-        if self._export_worker is not None and self._export_worker.isRunning():
-            return
+        try:
+            session_id = self.worker.last_session_id
+            db_path = self.worker.last_db_path or self.db_path
+            if not session_id or not db_path.is_file():
+                self.status_bar.showMessage("No hay sesión grabada disponible para exportar")
+                return
+            if self._export_worker is not None and self._export_worker.isRunning():
+                return
 
-        self.controls.set_export_enabled(False)
-        self.status_bar.showMessage(f"Exportando sesión {session_id[:8]} a Apache Parquet...")
-        exp = ParquetExportWorker(
-            db_path=db_path,
-            session_id=session_id,
-            output_dir=self.exports_dir,
-            parent=self,
-        )
-        exp.export_finished.connect(self._on_export_finished)
-        exp.export_failed.connect(self._on_export_failed)
-        self._export_worker = exp
-        exp.start()
+            self.controls.set_export_enabled(False)
+            self.status_bar.showMessage(f"Exportando sesión {session_id[:8]} a Apache Parquet...")
+            exp = ParquetExportWorker(
+                db_path=db_path,
+                session_id=session_id,
+                output_dir=self.exports_dir,
+                flush_callback=self.worker.flush_storage_sync,
+                parent=self,
+            )
+            exp.export_finished.connect(self._on_export_finished)
+            exp.export_failed.connect(self._on_export_failed)
+            self._export_worker = exp
+            exp.start()
+        except Exception as exc:
+            self.controls.set_export_enabled(True)
+            self.status_bar.showMessage(f"Error iniciando exportación Parquet: {exc}")
 
     def _on_export_finished(self, result: ParquetExportResult) -> None:
+        if self._export_worker is not None:
+            self._export_worker.deleteLater()
+            self._export_worker = None
         self.controls.set_export_enabled(True)
         self.status_bar.showMessage(
             f"Parquet exportado ({result.sample_count} muestras, {result.dtc_count} DTCs): "
@@ -288,6 +296,9 @@ class MainWindow(QMainWindow):
         self.parquet_exported.emit(result)
 
     def _on_export_failed(self, err: str) -> None:
+        if self._export_worker is not None:
+            self._export_worker.deleteLater()
+            self._export_worker = None
         self.controls.set_export_enabled(True)
         self.status_bar.showMessage(err)
 

@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import threading
 from datetime import UTC, datetime
 from pathlib import Path
 
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtCore import QObject, Qt, Signal
 from PySide6.QtWidgets import (
     QComboBox,
     QFileDialog,
@@ -35,7 +36,7 @@ from ui.plot_helpers import DualAxisRpmVssPlot
 from ui.theme import COLORS
 
 
-class _SessionLoadWorker(QThread):
+class _SessionLoadWorker(QObject):
     """Load SQLite WAL or Apache Parquet session and run 4F27E analysis off the Qt thread."""
 
     loaded = Signal(object, list)  # SessionAnalysisResult, list[TelemetrySample]
@@ -54,8 +55,27 @@ class _SessionLoadWorker(QThread):
         self.db_path = db_path
         self.session_id = session_id
         self.parquet_samples_path = parquet_samples_path
+        self._thread: threading.Thread | None = None
 
-    def run(self) -> None:
+    def isRunning(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    def wait(self, timeout_ms: int = 2500) -> bool:
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=timeout_ms / 1000.0)
+        return not self.isRunning()
+
+    def start(self) -> None:
+        if self.isRunning():
+            return
+        self._thread = threading.Thread(
+            target=self._run,
+            name="focusscan-session-load",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def _run(self) -> None:
         try:
             if self.parquet_samples_path is not None:
                 meta, samples, events, dtcs = load_session_from_parquet(self.parquet_samples_path)
@@ -85,7 +105,7 @@ class _SessionLoadWorker(QThread):
             self.failed.emit(f"Error cargando sesión: {exc}")
 
 
-class _ReportExportWorker(QThread):
+class _ReportExportWorker(QObject):
     """Export JSON/Markdown diagnostic report + Parquet fault windows off the Qt thread."""
 
     exported = Signal(object)  # DiagnosticExportResult
@@ -102,8 +122,27 @@ class _ReportExportWorker(QThread):
         self.analysis = analysis
         self.samples = samples
         self.output_dir = output_dir
+        self._thread: threading.Thread | None = None
 
-    def run(self) -> None:
+    def isRunning(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    def wait(self, timeout_ms: int = 2500) -> bool:
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=timeout_ms / 1000.0)
+        return not self.isRunning()
+
+    def start(self) -> None:
+        if self.isRunning():
+            return
+        self._thread = threading.Thread(
+            target=self._run,
+            name="focusscan-report-export",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def _run(self) -> None:
         try:
             res = export_diagnostic_report(
                 analysis=self.analysis,
@@ -349,11 +388,13 @@ class AnalysisView(QWidget):
         self._start_load_worker(parquet_samples_path=Path(samples_path))
 
     def _on_open_parquet_clicked(self) -> None:
+        self.exports_dir.mkdir(parents=True, exist_ok=True)
         file_path, _ = QFileDialog.getOpenFileName(
             self,
             "Abrir sesión exportada (Apache Parquet)",
             str(self.exports_dir),
             "Parquet de muestras (*_samples.parquet *.parquet)",
+            options=QFileDialog.Option.DontUseNativeDialog,
         )
         if file_path:
             self.load_parquet_file(file_path)
