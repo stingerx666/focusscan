@@ -68,6 +68,8 @@ class BleTransport(BaseTransport):
         self._client: Any = None
         self._write_char: str | None = None
         self._notify_char: str | None = None
+        self._write_with_response: bool = False
+        self._loop: asyncio.AbstractEventLoop | None = None
         self._lock = asyncio.Lock()
         self._rx_buffer = bytearray()
         self._prompt_event = asyncio.Event()
@@ -77,6 +79,21 @@ class BleTransport(BaseTransport):
         if b">" in data:
             self._prompt_event.set()
 
+    def _on_disconnected(self, _client: Any) -> None:
+        self._state = ConnectionState.DISCONNECTED
+        loop = self._loop
+        if loop is not None and not loop.is_closed():
+            loop.call_soon_threadsafe(self._prompt_event.set)
+        else:
+            self._prompt_event.set()
+
+    @staticmethod
+    def _needs_write_response(props: set[str]) -> bool:
+        """Use write-without-response only when explicitly supported by the GATT characteristic."""
+        if "write-without-response" in props:
+            return False
+        return "write" in props
+
     def _resolve_characteristics(self, services: Any) -> tuple[str, str]:
         available: dict[str, set[str]] = {}
         for service in services:
@@ -84,10 +101,13 @@ class BleTransport(BaseTransport):
                 available[char.uuid.lower()] = set(char.properties)
 
         if self._preferred_write_uuid and self._preferred_notify_uuid:
+            props = available.get(self._preferred_write_uuid, set())
+            self._write_with_response = self._needs_write_response(props)
             return self._preferred_write_uuid, self._preferred_notify_uuid
 
         for write_uuid, notify_uuid in KNOWN_OBD_GATT_PROFILES:
             if write_uuid in available and notify_uuid in available:
+                self._write_with_response = self._needs_write_response(available[write_uuid])
                 return write_uuid, notify_uuid
 
         # Generic fallback: pick first writable and first notifiable characteristic
@@ -104,6 +124,7 @@ class BleTransport(BaseTransport):
             None,
         )
         if write_fallback and notify_fallback:
+            self._write_with_response = self._needs_write_response(available[write_fallback])
             return write_fallback, notify_fallback
 
         raise TransportError(
@@ -114,16 +135,22 @@ class BleTransport(BaseTransport):
         from bleak import BleakClient
 
         self._state = ConnectionState.CONNECTING
+        self._loop = asyncio.get_running_loop()
         try:
-            client = BleakClient(self.address, timeout=self._connect_timeout)
+            client = BleakClient(
+                self.address,
+                timeout=self._connect_timeout,
+                disconnected_callback=self._on_disconnected,
+            )
             await client.connect()
+            # Store client immediately so partial setup failure disconnects cleanly
+            self._client = client
             write_uuid, notify_uuid = self._resolve_characteristics(client.services)
             self._write_char = write_uuid
             self._notify_char = notify_uuid
             self._rx_buffer.clear()
             self._prompt_event.clear()
             await client.start_notify(notify_uuid, self._on_notify)
-            self._client = client
             self._state = ConnectionState.CONNECTED
         except Exception as exc:
             self._state = ConnectionState.ERROR
@@ -133,10 +160,13 @@ class BleTransport(BaseTransport):
     async def disconnect(self) -> None:
         client = self._client
         self._client = None
+        notify_char = self._notify_char
+        self._write_char = None
+        self._notify_char = None
         if client is not None:
             try:
-                if self._notify_char and getattr(client, "is_connected", False):
-                    await client.stop_notify(self._notify_char)
+                if notify_char and getattr(client, "is_connected", False):
+                    await client.stop_notify(notify_char)
             except Exception:
                 pass
             try:
@@ -152,11 +182,17 @@ class BleTransport(BaseTransport):
 
         payload = (command.strip() + "\r").encode("ascii")
         async with self._lock:
+            if not self.is_connected or self._client is None or self._write_char is None:
+                raise TransportNotConnectedError("BleTransport se desconectó")
             self._rx_buffer.clear()
             self._prompt_event.clear()
             started = time.monotonic()
             try:
-                await self._client.write_gatt_char(self._write_char, payload, response=False)
+                await self._client.write_gatt_char(
+                    self._write_char,
+                    payload,
+                    response=self._write_with_response,
+                )
                 await asyncio.wait_for(self._prompt_event.wait(), timeout=timeout)
             except TimeoutError as exc:
                 self._metrics.record_timeout(len(payload))
@@ -165,7 +201,15 @@ class BleTransport(BaseTransport):
                 ) from exc
             except Exception as exc:
                 self._metrics.record_error(len(payload))
+                if self._client is not None and not getattr(self._client, "is_connected", True):
+                    self._state = ConnectionState.DISCONNECTED
                 raise TransportError(f"Error BLE enviando '{command}': {exc}") from exc
+
+            if not self.is_connected:
+                self._metrics.record_error(len(payload))
+                raise TransportNotConnectedError(
+                    f"El adaptador BLE {self.address} se desconectó durante '{command}'"
+                )
 
             raw_bytes = bytes(self._rx_buffer)
             elapsed_ms = (time.monotonic() - started) * 1000.0

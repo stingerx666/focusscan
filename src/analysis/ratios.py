@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 
 from config import VehicleConfig
 from models import DtcRecord, EventType, SessionEvent, SessionMeta, TelemetrySample
+from obd.dtc import is_transmission_dtc
 
 
 @dataclass(slots=True)
@@ -25,8 +26,12 @@ class DetectionThresholds:
     loss_4th_ratio_factor: float = 1.22
     shift_grace_ms: int = 800
     min_consecutive_samples: int = 2
+    min_episode_duration_ms: int = 350
+    max_missing_gap_samples: int = 1
+    drop_4_to_3_min_tps: float = 10.0
     drop_4_to_3_max_tps: float = 35.0
     drop_4_to_3_min_vss_kmh: float = 65.0
+    drop_4_to_3_max_decel_kmh: float = 4.0
     correlation_window_ms: int = 15_000
 
 
@@ -112,11 +117,15 @@ def _finalize_episode(
     first_s = episode_samples[0][0]
     last_s = episode_samples[-1][0]
     peak_s, peak_ratio = max(episode_samples, key=lambda pair: pair[1])
-    excess_pct = ((peak_ratio / nominal_ratio) - 1.0) * 100.0 if nominal_ratio > 0 else 0.0
+    raw_excess_pct = ((peak_ratio / nominal_ratio) - 1.0) * 100.0 if nominal_ratio > 0 else 0.0
+    excess_pct = (
+        max(0.0, raw_excess_pct) if anomaly_type == "unexpected_drop_4_to_3" else raw_excess_pct
+    )
 
     # Correlate manual fault events & DTC snapshots near this episode
     win_start = first_s.ts_mono_ms - correlation_window_ms
     win_end = last_s.ts_mono_ms + correlation_window_ms
+    end_dtc_max_gap = correlation_window_ms * 8  # Associate session_end trans DTCs within ~2 min
 
     rel_events = [
         ev.event_id
@@ -130,12 +139,17 @@ def _finalize_episode(
             if (win_start <= d.ts_mono_ms <= win_end)
             or (
                 d.trigger == "session_end"
-                and d.code.split("-", 1)[0] in {"P0730", "P0733", "P0734", "P0750", "P0894"}
+                and d.ts_mono_ms >= first_s.ts_mono_ms
+                and (d.ts_mono_ms - last_s.ts_mono_ms) <= end_dtc_max_gap
+                and is_transmission_dtc(d.code, d.ecu_address)
             )
         }
     )
 
-    severity = "high" if excess_pct >= 28.0 or anomaly_type == "loss_4th" else "medium"
+    if anomaly_type == "unexpected_drop_4_to_3":
+        severity = "high" if excess_pct >= 28.0 else "medium"
+    else:
+        severity = "high" if excess_pct >= 28.0 or anomaly_type == "loss_4th" else "medium"
     tft_txt = f"{peak_s.tft_c:.1f} °C" if peak_s.tft_c is not None else "N/D"
     dtc_txt = ", ".join(rel_dtcs) if rel_dtcs else "ninguno"
 
@@ -229,28 +243,33 @@ def analyze_session(
     active_type: str | None = None
     active_samples: list[tuple[TelemetrySample, float]] = []
     active_nominal: float = nominal_3
+    missing_gap_count = 0
 
     last_gear: int | None = None
+    last_vss: float | None = None
     last_gear_change_mono: int = t0
     stable_4th_count = 0
 
     def _flush_active() -> None:
-        nonlocal active_type, active_samples
+        nonlocal active_type, active_samples, missing_gap_count
         if active_type is not None and len(active_samples) >= cfg.min_consecutive_samples:
-            anomalies.append(
-                _finalize_episode(
-                    episode_idx=len(anomalies) + 1,
-                    anomaly_type=active_type,
-                    episode_samples=active_samples,
-                    nominal_ratio=active_nominal,
-                    t0_mono_ms=t0,
-                    events=events,
-                    dtcs=dtcs,
-                    correlation_window_ms=cfg.correlation_window_ms,
+            ep_dur_ms = active_samples[-1][0].ts_mono_ms - active_samples[0][0].ts_mono_ms
+            if ep_dur_ms >= cfg.min_episode_duration_ms:
+                anomalies.append(
+                    _finalize_episode(
+                        episode_idx=len(anomalies) + 1,
+                        anomaly_type=active_type,
+                        episode_samples=active_samples,
+                        nominal_ratio=active_nominal,
+                        t0_mono_ms=t0,
+                        events=events,
+                        dtcs=dtcs,
+                        correlation_window_ms=cfg.correlation_window_ms,
+                    )
                 )
-            )
         active_type = None
         active_samples = []
+        missing_gap_count = 0
 
     for s in ordered:
         gear = s.gear_cmd
@@ -260,6 +279,9 @@ def analyze_session(
 
         # Track gear command transitions & detect unexpected forced 4->3 drop at steady cruise
         if gear is not None and last_gear is not None and gear != last_gear:
+            not_braking = last_vss is None or (
+                vss is not None and (last_vss - vss) <= cfg.drop_4_to_3_max_decel_kmh
+            )
             if (
                 last_gear == 4
                 and gear == 3
@@ -267,7 +289,8 @@ def analyze_session(
                 and vss is not None
                 and vss >= cfg.drop_4_to_3_min_vss_kmh
                 and tps is not None
-                and tps <= cfg.drop_4_to_3_max_tps
+                and cfg.drop_4_to_3_min_tps <= tps <= cfg.drop_4_to_3_max_tps
+                and not_braking
                 and ratio is not None
             ):
                 _flush_active()
@@ -276,7 +299,7 @@ def analyze_session(
                         episode_idx=len(anomalies) + 1,
                         anomaly_type="unexpected_drop_4_to_3",
                         episode_samples=[(s, ratio)],
-                        nominal_ratio=nominal_4,
+                        nominal_ratio=nominal_3,
                         t0_mono_ms=t0,
                         events=events,
                         dtcs=dtcs,
@@ -288,6 +311,16 @@ def analyze_session(
 
         if gear is not None:
             last_gear = gear
+        if vss is not None:
+            last_vss = vss
+
+        # Tolerate brief dropped CAN read without fragmenting an active anomaly episode
+        if (gear is None or ratio is None or vss is None) and active_type is not None:
+            missing_gap_count += 1
+            if missing_gap_count <= cfg.max_missing_gap_samples:
+                continue
+            _flush_active()
+            continue
 
         in_shift_grace = (s.ts_mono_ms - last_gear_change_mono) < cfg.shift_grace_ms
         detected_kind: str | None = None
@@ -313,6 +346,7 @@ def analyze_session(
             _flush_active()
         elif detected_kind == active_type:
             assert ratio is not None
+            missing_gap_count = 0
             active_samples.append((s, ratio))
         else:
             _flush_active()
@@ -320,6 +354,7 @@ def analyze_session(
             active_type = detected_kind
             active_nominal = detected_nom
             active_samples = [(s, ratio)]
+            missing_gap_count = 0
 
     _flush_active()
 
@@ -356,8 +391,13 @@ def analyze_session(
         ]
         if hot_anoms:
             min_hot_tft = min(a.tft_at_peak_c for a in hot_anoms if a.tft_at_peak_c is not None)
+            scope_txt = (
+                "todas las anomalías aparecieron"
+                if len(hot_anoms) == len(anomalies)
+                else f"{len(hot_anoms)} de {len(anomalies)} anomalía(s) aparecieron"
+            )
             notes.append(
-                f"Correlación térmica: las anomalías aparecieron con fluido caliente "
+                f"Correlación térmica: {scope_txt} con fluido caliente "
                 f"(TFT ≥ {min_hot_tft:.1f} °C), patrón compatible con fuga interna en circuito 3-4 "
                 "/ end cover o desgaste de sellos al bajar la viscosidad del ATF."
             )

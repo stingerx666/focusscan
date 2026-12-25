@@ -21,6 +21,7 @@ class DetectedEcuProfile:
     tft_signal_key: str | None = None
     tft_did: str | None = None
     supported_optional_signals: list[str] = field(default_factory=list)
+    tft_tx: str | None = None
 
 
 async def _probe_tft_on_ecu(
@@ -58,49 +59,68 @@ async def autodetect_transmission_ecu(
         ("PCM", veh.pcm_tx, veh.pcm_rx),
     ]
 
-    best_profile: DetectedEcuProfile | None = None
+    gear_hit: tuple[str, str, str] | None = None
+    tft_hit: tuple[str, str, str, str, str] | None = None
+    optional_by_ecu: dict[str, list[str]] = {}
 
     for role_name, tx_addr, rx_addr in candidates:
         gear_ok = False
         try:
-            await dec.read_signal(client, "gear_cmd", tx_header=tx_addr)
+            gear_raw = await dec.read_signal(client, "gear_cmd", tx_header=tx_addr)
+            dec.decode_gear(gear_raw)
             gear_ok = True
         except (ObdProtocolError, TransportError, ValueError):
             gear_ok = False
 
-        tft_key, tft_did = await _probe_tft_on_ecu(client, dec, config, tx_addr)
+        tft_key: str | None = None
+        tft_did: str | None = None
+        if tft_hit is None:
+            tft_key, tft_did = await _probe_tft_on_ecu(client, dec, config, tx_addr)
 
-        if gear_ok or tft_key is not None:
-            optional_ok: list[str] = []
-            if probe_optional:
-                for sig_key, sig in config.signals.items():
-                    if not sig.optional or sig_key == config.tft_calibration.fallback_signal:
-                        continue
-                    try:
-                        await dec.read_signal(client, sig_key, tx_header=tx_addr)
-                        optional_ok.append(sig_key)
-                    except (ObdProtocolError, TransportError, ValueError):
-                        continue
+        if gear_ok and gear_hit is None:
+            gear_hit = (role_name, tx_addr, rx_addr)
+        if tft_key is not None and tft_did is not None and tft_hit is None:
+            tft_hit = (role_name, tx_addr, rx_addr, tft_key, tft_did)
 
-            profile = DetectedEcuProfile(
-                pcm_tx=veh.pcm_tx,
-                pcm_rx=veh.pcm_rx,
-                trans_tx=tx_addr,
-                trans_rx=rx_addr,
-                trans_module_name=f"{role_name} ({tx_addr})",
-                gear_cmd_supported=gear_ok,
-                tft_signal_key=tft_key,
-                tft_did=tft_did,
-                supported_optional_signals=optional_ok,
-            )
-            # Prefer ECU with gear_cmd support; return immediately if both gear & TFT work
-            if gear_ok and tft_key is not None:
-                return profile
-            if best_profile is None or (gear_ok and not best_profile.gear_cmd_supported):
-                best_profile = profile
+        if probe_optional and (gear_ok or tft_key is not None):
+            opt_ok: list[str] = []
+            for sig_key, sig in config.signals.items():
+                if not sig.optional or sig_key == config.tft_calibration.fallback_signal:
+                    continue
+                try:
+                    await dec.read_signal(client, sig_key, tx_header=tx_addr)
+                    opt_ok.append(sig_key)
+                except (ObdProtocolError, TransportError, ValueError):
+                    continue
+            optional_by_ecu[tx_addr] = opt_ok
 
-    if best_profile is not None:
-        return best_profile
+        # Fast-path exit when both gear & TFT were verified on this ECU
+        if gear_hit is not None and tft_hit is not None:
+            break
+
+    if gear_hit is not None or tft_hit is not None:
+        primary = gear_hit if gear_hit is not None else (tft_hit[0], tft_hit[1], tft_hit[2])  # type: ignore[index]
+        role_name, trans_tx, trans_rx = primary
+        tft_tx = tft_hit[1] if tft_hit is not None else None
+        tft_key = tft_hit[3] if tft_hit is not None else None
+        tft_did = tft_hit[4] if tft_hit is not None else None
+
+        module_name = f"{role_name} ({trans_tx})"
+        if tft_tx is not None and tft_tx != trans_tx:
+            module_name = f"{role_name} ({trans_tx}) + TFT ({tft_tx})"
+
+        return DetectedEcuProfile(
+            pcm_tx=veh.pcm_tx,
+            pcm_rx=veh.pcm_rx,
+            trans_tx=trans_tx,
+            trans_rx=trans_rx,
+            trans_module_name=module_name,
+            gear_cmd_supported=gear_hit is not None,
+            tft_signal_key=tft_key,
+            tft_did=tft_did,
+            supported_optional_signals=optional_by_ecu.get(trans_tx, []),
+            tft_tx=tft_tx,
+        )
 
     # Fallback when neither TCM nor PCM answers Mode 22 (standard OBD2-only fallback)
     return DetectedEcuProfile(
@@ -121,6 +141,8 @@ def resolve_tx_header(
     config: FocusScanConfig,
 ) -> str:
     """Resolve CAN TX address for a signal using autodetected transmission ECU."""
+    if signal_key == detected.tft_signal_key and detected.tft_tx:
+        return detected.tft_tx
     sig = config.signals[signal_key]
     if sig.ecu == "trans":
         return detected.trans_tx

@@ -47,9 +47,14 @@ class GamepadListener(QThread):
         if self.isRunning():
             self.wait(1500)
 
-    def _find_device(self) -> str | None:
-        candidates = sorted(glob.glob(self._device_glob))
-        return candidates[0] if candidates else None
+    def _open_first_available_device(self) -> tuple[int, str] | None:
+        for path in sorted(glob.glob(self._device_glob)):
+            try:
+                fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+                return fd, path
+            except OSError:
+                continue
+        return None
 
     def run(self) -> None:
         fd: int | None = None
@@ -57,24 +62,20 @@ class GamepadListener(QThread):
 
         while not self._stop_requested:
             if fd is None:
-                path = self._find_device()
-                if path is None:
+                opened = self._open_first_available_device()
+                if opened is None:
                     self.msleep(400)
                     continue
-                try:
-                    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
-                    active_path = path
-                    self.device_status_changed.emit(f"Gamepad activo: {path}")
-                except OSError:
-                    fd = None
-                    self.msleep(1000)
-                    continue
+                fd, active_path = opened
+                self.device_status_changed.emit(f"Gamepad activo: {active_path}")
 
             try:
                 ready, _, _ = select.select([fd], [], [], 0.15)
                 if not ready:
                     continue
                 data = os.read(fd, _JS_EVENT_SIZE)
+                if not data:
+                    raise OSError("Gamepad EOF")
                 if len(data) < _JS_EVENT_SIZE:
                     continue
                 _ts, value, ev_type, number = struct.unpack(_JS_EVENT_FMT, data)

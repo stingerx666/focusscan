@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Self
 
 from models import DtcRecord, SessionEvent, SessionMeta, TelemetrySample
-from storage.schema import open_wal_connection
+from storage.schema import open_readonly_connection
 
 
 @dataclass(slots=True)
@@ -31,7 +31,7 @@ class StorageReader:
 
     def open(self) -> None:
         if self._conn is None:
-            self._conn = open_wal_connection(self.db_path)
+            self._conn = open_readonly_connection(self.db_path)
 
     def close(self) -> None:
         if self._conn is not None:

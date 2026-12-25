@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import glob
 import re
+import select
 import socket
 import time
 from typing import Any
@@ -81,8 +82,23 @@ class RfcommSocketTransport(BaseTransport):
                 await asyncio.to_thread(sock.close)
         self._state = ConnectionState.DISCONNECTED
 
+    @staticmethod
+    def _drain_rx_sync(sock: socket.socket) -> None:
+        """Discard stale unread bytes (e.g., late replies after a timeout) to prevent desync."""
+        for _ in range(32):
+            try:
+                ready, _, _ = select.select([sock], [], [], 0.0)
+            except (OSError, TypeError, ValueError):
+                break
+            if not ready:
+                break
+            chunk = sock.recv(1024)
+            if not chunk:
+                raise ConnectionResetError("El adaptador Bluetooth cerró la conexión RFCOMM")
+
     def _exchange_sync(self, payload: bytes, timeout: float) -> bytes:
         assert self._sock is not None
+        self._drain_rx_sync(self._sock)
         self._sock.settimeout(timeout)
         self._sock.sendall(payload)
         buf = bytearray()
@@ -105,6 +121,8 @@ class RfcommSocketTransport(BaseTransport):
 
         payload = (command.strip() + "\r").encode("ascii")
         async with self._lock:
+            if not self.is_connected or self._sock is None:
+                raise TransportNotConnectedError("RfcommSocketTransport no está conectado")
             started = time.monotonic()
             try:
                 raw_bytes = await asyncio.to_thread(self._exchange_sync, payload, timeout)
@@ -112,6 +130,12 @@ class RfcommSocketTransport(BaseTransport):
                 self._metrics.record_timeout(len(payload))
                 raise TransportTimeoutError(
                     f"Timeout RFCOMM ({timeout:.1f}s) esperando respuesta a '{command}'"
+                ) from exc
+            except (ConnectionResetError, BrokenPipeError, OSError) as exc:
+                self._metrics.record_error(len(payload))
+                await self.disconnect()
+                raise TransportNotConnectedError(
+                    f"Enlace RFCOMM perdido enviando '{command}': {exc}"
                 ) from exc
             except Exception as exc:
                 self._metrics.record_error(len(payload))
@@ -192,6 +216,8 @@ class RfcommSerialTransport(BaseTransport):
 
         payload = (command.strip() + "\r").encode("ascii")
         async with self._lock:
+            if not self.is_connected or self._serial is None:
+                raise TransportNotConnectedError("RfcommSerialTransport no está conectado")
             started = time.monotonic()
             try:
                 raw_bytes = await asyncio.to_thread(self._exchange_sync, payload, timeout)
@@ -200,8 +226,19 @@ class RfcommSerialTransport(BaseTransport):
                 raise TransportTimeoutError(
                     f"Timeout serial ({timeout:.1f}s) esperando respuesta a '{command}'"
                 ) from exc
+            except OSError as exc:
+                self._metrics.record_error(len(payload))
+                await self.disconnect()
+                raise TransportNotConnectedError(
+                    f"Dispositivo serial perdido enviando '{command}': {exc}"
+                ) from exc
             except Exception as exc:
                 self._metrics.record_error(len(payload))
+                if type(exc).__name__ == "SerialException":
+                    await self.disconnect()
+                    raise TransportNotConnectedError(
+                        f"Enlace serial RFCOMM perdido enviando '{command}': {exc}"
+                    ) from exc
                 raise TransportError(f"Error serial enviando '{command}': {exc}") from exc
 
             elapsed_ms = (time.monotonic() - started) * 1000.0

@@ -7,9 +7,11 @@ from pathlib import Path
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QCloseEvent, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
+    QAbstractSpinBox,
     QApplication,
     QLineEdit,
     QMainWindow,
+    QPlainTextEdit,
     QStatusBar,
     QTabWidget,
     QVBoxLayout,
@@ -145,6 +147,7 @@ class MainWindow(QMainWindow):
         self.worker.dtc_snapshot_ready.connect(self._on_dtc_snapshot)
         self.worker.transmission_dtc_scan_completed.connect(self._on_transmission_dtc_scan)
         self.worker.ble_devices_found.connect(self.controls.populate_ble_devices)
+        self.worker.ble_scan_failed.connect(self.controls.on_ble_scan_failed)
         self.worker.error_occurred.connect(self._on_worker_error)
 
     def _on_connect_requested(self, req: TransportRequest) -> None:
@@ -167,7 +170,7 @@ class MainWindow(QMainWindow):
         self,
         meta: SessionMeta,
         detected_ecu: DetectedEcuProfile,
-        initial_dtcs: list[DtcRecord],
+        _initial_dtcs: list[DtcRecord],
     ) -> None:
         self._is_recording = True
         self._active_ecu_label = detected_ecu.trans_module_name
@@ -175,8 +178,6 @@ class MainWindow(QMainWindow):
         self.controls.set_recording_state(True)
         self.controls.set_export_enabled(True)
         self.controls.update_ecu_and_hz(self._active_ecu_label, 0.0, self._active_tft_did)
-        if initial_dtcs:
-            self.telemetry_view.add_dtc_records("session_start", initial_dtcs)
         self.status_bar.showMessage(
             f"Grabando sesión {meta.session_id[:8]} · {detected_ecu.trans_module_name} · "
             f"TFT {detected_ecu.tft_did or 'N/D'} · WAL activo"
@@ -186,9 +187,7 @@ class MainWindow(QMainWindow):
         self._is_recording = False
         self.controls.set_recording_state(False)
         self.controls.set_export_enabled(True)
-        if end_dtcs:
-            self.telemetry_view.add_dtc_records("session_end", end_dtcs)
-        self.analysis_view.refresh_sessions()
+        self.analysis_view.refresh_sessions_async()
         self.status_bar.showMessage(
             f"Sesión {session_id[:8]} guardada en SQLite WAL ({len(end_dtcs)} DTCs al cierre). "
             "Lista para analizar o exportar a Apache Parquet."
@@ -218,16 +217,26 @@ class MainWindow(QMainWindow):
     def _on_transmission_dtc_scan(self, result: TransmissionDtcScanResult) -> None:
         self.telemetry_view.show_scan_summary(result)
         ecus = "/".join(result.ecus_scanned)
+        if not result.communication_ok:
+            self.status_bar.showMessage(
+                f"Advertencia: ningún módulo ({ecus}) respondió al escaneo DTC. "
+                "Verifica encendido en ON y adaptador OBD2."
+            )
+            return
         self.status_bar.showMessage(
             f"Lectura DTC transmisión ({ecus}): {len(result.transmission_records)} código(s) 4F27E "
             f"({len(result.all_records)} totales)."
         )
 
     def _on_worker_error(self, message: str) -> None:
+        # Ensure record button recovers if start_recording or stop_recording failed
+        self.controls.set_recording_state(self._is_recording)
         self.status_bar.showMessage(f"Aviso: {message}")
 
     def _on_space_shortcut(self) -> None:
-        if isinstance(QApplication.focusWidget(), QLineEdit):
+        if self.tabs.currentIndex() != 0:
+            return
+        if isinstance(QApplication.focusWidget(), (QLineEdit, QAbstractSpinBox, QPlainTextEdit)):
             return
         if self._is_recording:
             self.trigger_fault_snapshot(source=EventSource.KEYBOARD_SPACE)

@@ -156,7 +156,9 @@ class StorageWriter:
             daemon=True,
         )
         self._thread.start()
-        self._ready.wait(timeout=5.0)
+        if not self._ready.wait(timeout=5.0):
+            self._running = False
+            raise TimeoutError("Timeout esperando inicialización de StorageWriter SQLite WAL")
         if self._startup_error is not None:
             self._running = False
             raise RuntimeError(f"Error iniciando StorageWriter: {self._startup_error}") from (
@@ -164,7 +166,7 @@ class StorageWriter:
             )
 
     def stop(self, timeout: float = 5.0) -> None:
-        if not self._running:
+        if not self._running and self._thread is None:
             return
         self._running = False
         self._queue.put(_StopCmd())
@@ -238,6 +240,16 @@ class StorageWriter:
         self._queue.put(_FlushCmd(done=done, checkpoint=checkpoint))
         return done.wait(timeout=timeout)
 
+    @staticmethod
+    def _safe_rollback(conn: sqlite3.Connection) -> None:
+        if conn.in_transaction:
+            with contextlib.suppress(Exception):
+                conn.execute("ROLLBACK")
+
+    def _record_error(self, exc: Exception) -> None:
+        with self._stats_lock:
+            self._stats.last_error = f"{type(exc).__name__}: {exc}"
+
     def _flush_sample_buffer(
         self,
         conn: sqlite3.Connection,
@@ -270,15 +282,225 @@ class StorageWriter:
         try:
             conn.executemany(_INSERT_SAMPLE_SQL, rows)
             conn.execute("COMMIT")
+            written = len(buffer)
+            buffer.clear()
+            with self._stats_lock:
+                self._stats.samples_written += written
+                self._stats.batches_committed += 1
+        except sqlite3.IntegrityError as exc:
+            # Isolate bad row(s) (e.g. FK mismatch) so valid samples in the batch are preserved
+            self._safe_rollback(conn)
+            self._record_error(exc)
+            saved = 0
+            conn.execute("BEGIN")
+            try:
+                for row in rows:
+                    try:
+                        conn.execute(_INSERT_SAMPLE_SQL, row)
+                        saved += 1
+                    except sqlite3.IntegrityError:
+                        continue
+                conn.execute("COMMIT")
+            except Exception:
+                self._safe_rollback(conn)
+                raise
+            finally:
+                buffer.clear()
+            if saved:
+                with self._stats_lock:
+                    self._stats.samples_written += saved
+                    self._stats.batches_committed += 1
         except Exception:
-            conn.execute("ROLLBACK")
+            self._safe_rollback(conn)
+            # Keep buffer for retry up to a safe memory ceiling
+            max_keep = self.batch_size * 10
+            if len(buffer) > max_keep:
+                del buffer[: len(buffer) - max_keep]
             raise
 
-        written = len(buffer)
-        buffer.clear()
-        with self._stats_lock:
-            self._stats.samples_written += written
-            self._stats.batches_committed += 1
+    def _process_item(
+        self,
+        conn: sqlite3.Connection,
+        item: _QueueItem,
+        sample_buffer: list[TelemetrySample],
+        last_flush: float,
+    ) -> tuple[bool, float]:
+        """Process a single queue command; return (should_stop, updated_last_flush)."""
+        if isinstance(item, _SampleCmd):
+            sample_buffer.append(item.sample)
+            if (
+                len(sample_buffer) >= self.batch_size
+                or (time.monotonic() - last_flush) >= self.flush_interval_s
+            ):
+                self._flush_sample_buffer(conn, sample_buffer)
+                last_flush = time.monotonic()
+            return False, last_flush
+
+        if isinstance(item, _StartSessionCmd):
+            if sample_buffer:
+                self._flush_sample_buffer(conn, sample_buffer)
+            m = item.meta
+            conn.execute("BEGIN")
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO sessions (
+                        session_id, started_at_utc_ms, started_at_mono_ms, ended_at_utc_ms,
+                        vehicle_profile, adapter_info, transport_type,
+                        ecu_trans_address, polling_profile, notes, schema_version
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        m.session_id,
+                        m.started_at_utc_ms,
+                        m.started_at_mono_ms,
+                        m.ended_at_utc_ms,
+                        m.vehicle_profile,
+                        m.adapter_info,
+                        m.transport_type,
+                        m.ecu_trans_address,
+                        m.polling_profile,
+                        m.notes,
+                        SCHEMA_VERSION,
+                    ),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                self._safe_rollback(conn)
+                raise
+            return False, time.monotonic()
+
+        if isinstance(item, _UpdateMetaCmd):
+            updates: list[str] = []
+            params: list[object] = []
+            if item.ecu_trans_address is not None:
+                updates.append("ecu_trans_address = ?")
+                params.append(item.ecu_trans_address)
+            if item.adapter_info is not None:
+                updates.append("adapter_info = ?")
+                params.append(item.adapter_info)
+            if updates:
+                params.append(item.session_id)
+                conn.execute("BEGIN")
+                try:
+                    conn.execute(
+                        f"UPDATE sessions SET {', '.join(updates)} WHERE session_id = ?",
+                        params,
+                    )
+                    conn.execute("COMMIT")
+                except Exception:
+                    self._safe_rollback(conn)
+                    raise
+            return False, last_flush
+
+        if isinstance(item, _EventCmd):
+            # Immediate flush + commit for fault marker durability
+            if sample_buffer:
+                self._flush_sample_buffer(conn, sample_buffer)
+            ev = item.event
+            conn.execute("BEGIN")
+            try:
+                conn.execute(
+                    _INSERT_EVENT_SQL,
+                    (
+                        ev.event_id,
+                        ev.session_id,
+                        ev.ts_mono_ms,
+                        ev.ts_utc_ms,
+                        ev.event_type,
+                        ev.label,
+                        ev.source,
+                        ev.notes,
+                    ),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                self._safe_rollback(conn)
+                raise
+            with self._stats_lock:
+                self._stats.events_written += 1
+            return False, time.monotonic()
+
+        if isinstance(item, _DtcBatchCmd):
+            # Immediate flush + commit for DTC snapshot durability
+            if sample_buffer:
+                self._flush_sample_buffer(conn, sample_buffer)
+            rows = [
+                (
+                    r.session_id,
+                    r.event_id,
+                    r.ts_mono_ms,
+                    r.ts_utc_ms,
+                    r.trigger,
+                    r.ecu_address,
+                    r.service,
+                    r.code,
+                    r.status_byte,
+                    r.raw_hex,
+                    r.description,
+                )
+                for r in item.records
+            ]
+            conn.execute("BEGIN")
+            try:
+                conn.executemany(_INSERT_DTC_SQL, rows)
+                conn.execute("COMMIT")
+            except Exception:
+                self._safe_rollback(conn)
+                raise
+            with self._stats_lock:
+                self._stats.dtcs_written += len(rows)
+            return False, time.monotonic()
+
+        if isinstance(item, _EndSessionCmd):
+            if sample_buffer:
+                self._flush_sample_buffer(conn, sample_buffer)
+            conn.execute("BEGIN")
+            try:
+                if item.notes is not None:
+                    conn.execute(
+                        "UPDATE sessions SET ended_at_utc_ms = ?, notes = ? WHERE session_id = ?",
+                        (item.ended_at_utc_ms, item.notes, item.session_id),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE sessions SET ended_at_utc_ms = ? WHERE session_id = ?",
+                        (item.ended_at_utc_ms, item.session_id),
+                    )
+                conn.execute("COMMIT")
+            except Exception:
+                self._safe_rollback(conn)
+                raise
+            return False, time.monotonic()
+
+        if isinstance(item, _FlushCmd):
+            try:
+                if sample_buffer:
+                    self._flush_sample_buffer(conn, sample_buffer)
+                if item.checkpoint:
+                    conn.execute("PRAGMA wal_checkpoint(PASSIVE);")
+                last_flush = time.monotonic()
+            finally:
+                item.done.set()
+            return False, last_flush
+
+        if isinstance(item, _StopCmd):
+            if sample_buffer:
+                self._flush_sample_buffer(conn, sample_buffer)
+            with contextlib.suppress(Exception):
+                conn.execute("PRAGMA wal_checkpoint(PASSIVE);")
+            return True, last_flush
+
+        return False, last_flush
+
+    def _wake_remaining_flushes(self) -> None:
+        while True:
+            try:
+                pending = self._queue.get_nowait()
+            except queue.Empty:
+                break
+            if isinstance(pending, _FlushCmd):
+                pending.done.set()
 
     def _worker_loop(self) -> None:
         conn: sqlite3.Connection | None = None
@@ -290,6 +512,7 @@ class StorageWriter:
             initialize_database(conn)
         except BaseException as exc:
             self._startup_error = exc
+            self._running = False
             self._ready.set()
             return
 
@@ -303,173 +526,30 @@ class StorageWriter:
                     item = self._queue.get(timeout=wait_s)
                 except queue.Empty:
                     if sample_buffer:
-                        self._flush_sample_buffer(conn, sample_buffer)
-                        last_flush = time.monotonic()
+                        try:
+                            self._flush_sample_buffer(conn, sample_buffer)
+                            last_flush = time.monotonic()
+                        except Exception as exc:
+                            self._safe_rollback(conn)
+                            self._record_error(exc)
                     continue
 
-                if isinstance(item, _SampleCmd):
-                    sample_buffer.append(item.sample)
-                    if (
-                        len(sample_buffer) >= self.batch_size
-                        or (time.monotonic() - last_flush) >= self.flush_interval_s
-                    ):
-                        self._flush_sample_buffer(conn, sample_buffer)
-                        last_flush = time.monotonic()
-
-                elif isinstance(item, _StartSessionCmd):
-                    if sample_buffer:
-                        self._flush_sample_buffer(conn, sample_buffer)
-                    m = item.meta
-                    conn.execute("BEGIN")
-                    try:
-                        conn.execute(
-                            """
-                            INSERT INTO sessions (
-                                session_id, started_at_utc_ms, started_at_mono_ms, ended_at_utc_ms,
-                                vehicle_profile, adapter_info, transport_type,
-                                ecu_trans_address, polling_profile, notes, schema_version
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                            """,
-                            (
-                                m.session_id,
-                                m.started_at_utc_ms,
-                                m.started_at_mono_ms,
-                                m.ended_at_utc_ms,
-                                m.vehicle_profile,
-                                m.adapter_info,
-                                m.transport_type,
-                                m.ecu_trans_address,
-                                m.polling_profile,
-                                m.notes,
-                                SCHEMA_VERSION,
-                            ),
-                        )
-                        conn.execute("COMMIT")
-                    except Exception:
-                        conn.execute("ROLLBACK")
-                        raise
-                    last_flush = time.monotonic()
-
-                elif isinstance(item, _UpdateMetaCmd):
-                    updates: list[str] = []
-                    params: list[object] = []
-                    if item.ecu_trans_address is not None:
-                        updates.append("ecu_trans_address = ?")
-                        params.append(item.ecu_trans_address)
-                    if item.adapter_info is not None:
-                        updates.append("adapter_info = ?")
-                        params.append(item.adapter_info)
-                    if updates:
-                        params.append(item.session_id)
-                        conn.execute("BEGIN")
-                        try:
-                            conn.execute(
-                                f"UPDATE sessions SET {', '.join(updates)} WHERE session_id = ?",
-                                params,
-                            )
-                            conn.execute("COMMIT")
-                        except Exception:
-                            conn.execute("ROLLBACK")
-                            raise
-
-                elif isinstance(item, _EventCmd):
-                    # Immediate flush + commit for fault marker durability
-                    if sample_buffer:
-                        self._flush_sample_buffer(conn, sample_buffer)
-                    ev = item.event
-                    conn.execute("BEGIN")
-                    try:
-                        conn.execute(
-                            _INSERT_EVENT_SQL,
-                            (
-                                ev.event_id,
-                                ev.session_id,
-                                ev.ts_mono_ms,
-                                ev.ts_utc_ms,
-                                ev.event_type,
-                                ev.label,
-                                ev.source,
-                                ev.notes,
-                            ),
-                        )
-                        conn.execute("COMMIT")
-                    except Exception:
-                        conn.execute("ROLLBACK")
-                        raise
-                    with self._stats_lock:
-                        self._stats.events_written += 1
-                    last_flush = time.monotonic()
-
-                elif isinstance(item, _DtcBatchCmd):
-                    # Immediate flush + commit for DTC snapshot durability
-                    if sample_buffer:
-                        self._flush_sample_buffer(conn, sample_buffer)
-                    rows = [
-                        (
-                            r.session_id,
-                            r.event_id,
-                            r.ts_mono_ms,
-                            r.ts_utc_ms,
-                            r.trigger,
-                            r.ecu_address,
-                            r.service,
-                            r.code,
-                            r.status_byte,
-                            r.raw_hex,
-                            r.description,
-                        )
-                        for r in item.records
-                    ]
-                    conn.execute("BEGIN")
-                    try:
-                        conn.executemany(_INSERT_DTC_SQL, rows)
-                        conn.execute("COMMIT")
-                    except Exception:
-                        conn.execute("ROLLBACK")
-                        raise
-                    with self._stats_lock:
-                        self._stats.dtcs_written += len(rows)
-                    last_flush = time.monotonic()
-
-                elif isinstance(item, _EndSessionCmd):
-                    if sample_buffer:
-                        self._flush_sample_buffer(conn, sample_buffer)
-                    conn.execute("BEGIN")
-                    try:
-                        if item.notes is not None:
-                            conn.execute(
-                                "UPDATE sessions SET ended_at_utc_ms = ?, notes = ? "
-                                "WHERE session_id = ?",
-                                (item.ended_at_utc_ms, item.notes, item.session_id),
-                            )
-                        else:
-                            conn.execute(
-                                "UPDATE sessions SET ended_at_utc_ms = ? WHERE session_id = ?",
-                                (item.ended_at_utc_ms, item.session_id),
-                            )
-                        conn.execute("COMMIT")
-                    except Exception:
-                        conn.execute("ROLLBACK")
-                        raise
-                    last_flush = time.monotonic()
-
-                elif isinstance(item, _FlushCmd):
-                    if sample_buffer:
-                        self._flush_sample_buffer(conn, sample_buffer)
-                    if item.checkpoint:
-                        conn.execute("PRAGMA wal_checkpoint(PASSIVE);")
-                    last_flush = time.monotonic()
-                    item.done.set()
-
-                elif isinstance(item, _StopCmd):
-                    if sample_buffer:
-                        self._flush_sample_buffer(conn, sample_buffer)
-                    conn.execute("PRAGMA wal_checkpoint(PASSIVE);")
-                    break
-        except Exception as exc:
-            with self._stats_lock:
-                self._stats.last_error = f"{type(exc).__name__}: {exc}"
+                try:
+                    should_stop, last_flush = self._process_item(
+                        conn, item, sample_buffer, last_flush
+                    )
+                    if should_stop:
+                        break
+                except Exception as exc:
+                    self._safe_rollback(conn)
+                    self._record_error(exc)
+                    if isinstance(item, _FlushCmd):
+                        item.done.set()
+                    if isinstance(item, _StopCmd):
+                        break
         finally:
+            self._running = False
+            self._wake_remaining_flushes()
             if conn is not None:
                 with contextlib.suppress(Exception):
                     conn.close()

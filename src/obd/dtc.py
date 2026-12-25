@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import contextlib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from models import DtcRecord, now_timestamps
 from obd.elm327 import Elm327Client, ObdProtocolError, parse_obd_response
-from transport.base import TransportError
+from transport.base import TransportError, TransportNotConnectedError
 
 _DTC_PREFIXES = ("P", "C", "B", "U")
 
@@ -113,6 +113,20 @@ def decode_uds_status_flags(status_byte: int) -> list[str]:
     return [name for mask, name in bit_names if status_byte & mask]
 
 
+def decode_kwp_status_flags(status_byte: int) -> list[str]:
+    """Decode ISO 14230 / Ford KWP2000 (Service 18) status byte without UDS misinterpretation."""
+    flags: list[str] = []
+    if status_byte & 0x80:
+        flags.append("kwpWarningLamp")
+    if status_byte & 0x40:
+        flags.append("kwpValidated")
+    if status_byte & 0x20:
+        flags.append("kwpPresent")
+    if not flags:
+        flags.append(f"kwpStatus=0x{status_byte:02X}")
+    return flags
+
+
 def describe_dtc(code: str) -> str:
     """Return offline Spanish description for Ford 4F27E/OBD2/UDS DTCs."""
     upper = code.upper()
@@ -131,7 +145,7 @@ def describe_dtc(code: str) -> str:
 
 
 def parse_obd_mode03_07(payload: bytes, expected_response_sid: int) -> list[str]:
-    """Parse SAE J1979 Mode 03 (0x43) or Mode 07 (0x47) CAN response into DTC code list."""
+    """Parse SAE J1979 Mode 03 (0x43), Mode 07 (0x47), or Mode 0A (0x4A) CAN response."""
     if not payload or payload[0] != expected_response_sid:
         raise ObdProtocolError(
             f"Respuesta inesperada para servicio {expected_response_sid:02X}: "
@@ -140,14 +154,16 @@ def parse_obd_mode03_07(payload: bytes, expected_response_sid: int) -> list[str]
     if len(payload) == 1:
         return []
 
-    # Standard ISO 15765-4 CAN format: [0x43|0x47, count, dtc1_hi, dtc1_lo, ...]
+    # Standard ISO 15765-4 CAN format: [0x43|0x47|0x4A, count, dtc1_hi, dtc1_lo, ...]
     data = payload[1:]
     count = data[0]
-    if len(data) == 1 and count == 0:
+    if count == 0 and all(b == 0x00 for b in data[1:]):
         return []
 
-    if len(data) >= 1 + count * 2 and (len(data) - 1) % 2 == 0:
-        dtc_bytes = data[1 : 1 + count * 2]
+    # Validate ISO 15765-4 count byte: enough bytes for `count` DTCs and only 0x00 padding after
+    end_idx = 1 + count * 2
+    if count > 0 and end_idx <= len(data) and all(b == 0x00 for b in data[end_idx:]):
+        dtc_bytes = data[1:end_idx]
     elif len(data) % 2 == 0:
         # Fallback for adapters/ECUs omitting the CAN DTC count byte
         dtc_bytes = data
@@ -208,7 +224,7 @@ def parse_kwp_1800(payload: bytes) -> list[UdsDtcEntry]:
                 base_code=base,
                 ftb=0,
                 status_byte=status,
-                status_flags=decode_uds_status_flags(status),
+                status_flags=decode_kwp_status_flags(status),
             )
         )
     return entries
@@ -230,6 +246,8 @@ class TransmissionDtcScanResult:
     transmission_records: list[DtcRecord]
     ecus_scanned: list[str]
     protocols_responded: list[str]
+    communication_ok: bool = True
+    errors: list[str] = field(default_factory=list)
 
 
 def _rx_filter_for_ecu(ecu_addr: str) -> str | None:
@@ -250,7 +268,7 @@ async def read_all_dtcs(
 ) -> list[DtcRecord]:
     """Read Mode 03/07/0A, UDS 19 02 FF (8F fallback), and Ford KWP 18 00 FF 00 across PCM/TCM.
 
-    Always restores the previously active CAN header and RX filter so live polling resumes cleanly.
+    Always restores the previously active CAN header, RX filter, and ATST timeout.
     """
     result = await read_transmission_dtcs(
         client=client,
@@ -270,14 +288,22 @@ async def read_transmission_dtcs(
     event_id: str | None = None,
     ecus: tuple[str, ...] = ("7E1", "7E0"),
     timeout: float = 2.0,
+    dtc_can_timeout_hex: str = "64",
 ) -> TransmissionDtcScanResult:
     """Scan TCM (7E1) and PCM (7E0) across OBD2 (03/07/0A), UDS (19 02 FF/8F), and Ford KWP (18)."""
     previous_header = client.current_tx_header
+    previous_timeout_hex = client.current_timeout_hex
     records: list[DtcRecord] = []
     ecus_scanned: list[str] = []
     protocols_responded: set[str] = set()
+    errors: list[str] = []
+    last_transport_error: TransportError | None = None
 
     try:
+        # Relax CAN response timeout (~400 ms) so multi-frame UDS/KWP DTC replies are not cut off
+        with contextlib.suppress(ObdProtocolError):
+            await client.set_can_timeout(dtc_can_timeout_hex)
+
         for ecu in ecus:
             ecu_addr = ecu.strip().upper().zfill(3)
             ecus_scanned.append(ecu_addr)
@@ -290,7 +316,7 @@ async def read_transmission_dtcs(
             for cmd, resp_sid in (("03", 0x43), ("07", 0x47), ("0A", 0x4A)):
                 try:
                     raw = await client.request_raw(cmd, timeout=timeout)
-                    payload = parse_obd_response(raw)
+                    payload = parse_obd_response(raw, sent_command=cmd)
                     codes = parse_obd_mode03_07(payload, expected_response_sid=resp_sid)
                     protocols_responded.add(f"{ecu_addr}:{cmd}")
                     ts_mono, ts_utc = now_timestamps()
@@ -310,7 +336,13 @@ async def read_transmission_dtcs(
                                 description=describe_dtc(code),
                             )
                         )
-                except (ObdProtocolError, TransportError):
+                except TransportNotConnectedError:
+                    raise
+                except TransportError as exc:
+                    last_transport_error = exc
+                    errors.append(f"{ecu_addr}:{cmd} -> {exc}")
+                    continue
+                except ObdProtocolError:
                     continue
 
             # UDS 19 02 FF (with automatic fallback to 19 02 8F for stricter Ford strategies)
@@ -318,7 +350,7 @@ async def read_transmission_dtcs(
             for uds_cmd in ("1902FF", "19028F"):
                 try:
                     raw = await client.request_raw(uds_cmd, timeout=timeout)
-                    payload = parse_obd_response(raw)
+                    payload = parse_obd_response(raw, sent_command=uds_cmd)
                     uds_entries = parse_uds_1902(payload)
                     uds_ok = True
                     protocols_responded.add(f"{ecu_addr}:{uds_cmd}")
@@ -344,14 +376,20 @@ async def read_transmission_dtcs(
                             )
                         )
                     break
-                except (ObdProtocolError, TransportError):
+                except TransportNotConnectedError:
+                    raise
+                except TransportError as exc:
+                    last_transport_error = exc
+                    errors.append(f"{ecu_addr}:{uds_cmd} -> {exc}")
+                    continue
+                except ObdProtocolError:
                     continue
 
             # Fallback for older Ford Focus Mk2/Mk2.5 KWP2000-over-CAN modules (Service 18 00 FF 00)
             if not uds_ok:
                 try:
                     raw = await client.request_raw("1800FF00", timeout=timeout)
-                    payload = parse_obd_response(raw)
+                    payload = parse_obd_response(raw, sent_command="1800FF00")
                     kwp_entries = parse_kwp_1800(payload)
                     protocols_responded.add(f"{ecu_addr}:1800FF00")
                     ts_mono, ts_utc = now_timestamps()
@@ -375,11 +413,23 @@ async def read_transmission_dtcs(
                                 description=desc,
                             )
                         )
-                except (ObdProtocolError, TransportError):
+                except TransportNotConnectedError:
+                    raise
+                except TransportError as exc:
+                    last_transport_error = exc
+                    errors.append(f"{ecu_addr}:1800FF00 -> {exc}")
+                    continue
+                except ObdProtocolError:
                     continue
     finally:
         with contextlib.suppress(Exception):
+            await client.set_can_timeout(previous_timeout_hex)
+        with contextlib.suppress(Exception):
             await client.set_header(previous_header, rx_filter=None, use_rx_filter=True)
+
+    # Never report a false-negative "0 DTCs" if zero services answered due to transport failures
+    if not protocols_responded and last_transport_error is not None:
+        raise last_transport_error
 
     trans_only = [r for r in records if is_transmission_dtc(r.code, r.ecu_address)]
     return TransmissionDtcScanResult(
@@ -387,4 +437,6 @@ async def read_transmission_dtcs(
         transmission_records=trans_only,
         ecus_scanned=ecus_scanned,
         protocols_responded=sorted(protocols_responded),
+        communication_ok=bool(protocols_responded),
+        errors=errors,
     )

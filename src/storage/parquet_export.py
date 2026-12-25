@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 
 import pyarrow as pa
@@ -14,6 +14,11 @@ from storage.reader import StorageReader
 
 META_KEY = b"focusscan_session_meta"
 
+_SESSION_META_FIELDS = {f.name for f in fields(SessionMeta)}
+_SAMPLE_FIELDS = {f.name for f in fields(TelemetrySample)}
+_EVENT_FIELDS = {f.name for f in fields(SessionEvent)}
+_DTC_FIELDS = {f.name for f in fields(DtcRecord)}
+
 SAMPLES_ARROW_SCHEMA = pa.schema(
     [
         pa.field("session_id", pa.string(), nullable=False),
@@ -23,14 +28,14 @@ SAMPLES_ARROW_SCHEMA = pa.schema(
         pa.field("vss_kmh", pa.float64(), nullable=True),
         pa.field("tps_pct", pa.float64(), nullable=True),
         pa.field("load_pct", pa.float64(), nullable=True),
-        pa.field("gear_cmd", pa.int16(), nullable=True),
+        pa.field("gear_cmd", pa.int32(), nullable=True),
         pa.field("rpm_vss_ratio", pa.float64(), nullable=True),
         pa.field("tft_c", pa.float64(), nullable=True),
         pa.field("ect_c", pa.float64(), nullable=True),
         pa.field("tss_rpm", pa.float64(), nullable=True),
         pa.field("oss_rpm", pa.float64(), nullable=True),
         pa.field("epc_kpa", pa.float64(), nullable=True),
-        pa.field("solenoids_mask", pa.int16(), nullable=True),
+        pa.field("solenoids_mask", pa.int32(), nullable=True),
         pa.field("extra_json", pa.string(), nullable=True),
     ]
 )
@@ -140,7 +145,7 @@ def _dtcs_to_table(dtcs: list[DtcRecord], meta: SessionMeta) -> pa.Table:
     return pa.Table.from_pydict(data, schema=schema)
 
 
-def _write_parquet_atomic(table: pa.Table, target_path: Path, compression: str) -> None:
+def write_parquet_atomic(table: pa.Table, target_path: Path, compression: str = "zstd") -> None:
     """Write Parquet table atomically with safe codec fallback for all Linux builds."""
     tmp_path = target_path.with_suffix(target_path.suffix + ".tmp")
     codecs = [compression]
@@ -160,6 +165,9 @@ def _write_parquet_atomic(table: pa.Table, target_path: Path, compression: str) 
                 tmp_path.unlink(missing_ok=True)
     assert last_exc is not None
     raise last_exc
+
+
+_write_parquet_atomic = write_parquet_atomic
 
 
 def export_session_to_parquet(
@@ -185,9 +193,9 @@ def export_session_to_parquet(
     events_path = out_dir / f"{prefix}_events.parquet"
     dtcs_path = out_dir / f"{prefix}_dtcs.parquet"
 
-    _write_parquet_atomic(_samples_to_table(samples, meta), samples_path, compression)
-    _write_parquet_atomic(_events_to_table(events, meta), events_path, compression)
-    _write_parquet_atomic(_dtcs_to_table(dtcs, meta), dtcs_path, compression)
+    write_parquet_atomic(_samples_to_table(samples, meta), samples_path, compression)
+    write_parquet_atomic(_events_to_table(events, meta), events_path, compression)
+    write_parquet_atomic(_dtcs_to_table(dtcs, meta), dtcs_path, compression)
 
     return ParquetExportResult(
         session_id=session_id,
@@ -201,6 +209,10 @@ def export_session_to_parquet(
     )
 
 
+def _filter_dict(raw: dict[str, object], allowed: set[str]) -> dict[str, object]:
+    return {k: v for k, v in raw.items() if k in allowed}
+
+
 def load_session_from_parquet(
     samples_path: Path | str,
 ) -> tuple[SessionMeta, list[TelemetrySample], list[SessionEvent], list[DtcRecord]]:
@@ -211,9 +223,12 @@ def load_session_from_parquet(
     if raw_meta is None:
         raise ValueError(f"El archivo Parquet {s_path} no contiene metadatos de sesión FocusScan")
     meta_dict = json.loads(raw_meta.decode("utf-8"))
-    meta = SessionMeta(**meta_dict)
+    meta = SessionMeta(**_filter_dict(meta_dict, _SESSION_META_FIELDS))  # type: ignore[arg-type]
 
-    samples = [TelemetrySample(**row) for row in samples_table.to_pylist()]
+    samples = [
+        TelemetrySample(**_filter_dict(row, _SAMPLE_FIELDS))  # type: ignore[arg-type]
+        for row in samples_table.to_pylist()
+    ]
 
     events: list[SessionEvent] = []
     dtcs: list[DtcRecord] = []
@@ -224,12 +239,13 @@ def load_session_from_parquet(
         dtcs_path = s_path.with_name(f"{base}_dtcs.parquet")
         if events_path.is_file():
             events = [
-                SessionEvent(**row)
+                SessionEvent(**_filter_dict(row, _EVENT_FIELDS))  # type: ignore[arg-type]
                 for row in pq.read_table(events_path, use_threads=False).to_pylist()
             ]
         if dtcs_path.is_file():
             dtcs = [
-                DtcRecord(**row) for row in pq.read_table(dtcs_path, use_threads=False).to_pylist()
+                DtcRecord(**_filter_dict(row, _DTC_FIELDS))  # type: ignore[arg-type]
+                for row in pq.read_table(dtcs_path, use_threads=False).to_pylist()
             ]
 
     return meta, samples, events, dtcs

@@ -227,13 +227,21 @@ class ControlsBar(QFrame):
             rssi_txt = f" ({dev.rssi} dBm)" if dev.rssi is not None else ""
             self.address_combo.addItem(f"{dev.name} [{dev.address}]{rssi_txt}", dev.address)
 
+    def on_ble_scan_failed(self, _error: str = "") -> None:
+        """Restore BLE scan button if BlueZ discovery fails."""
+        self.scan_button.setEnabled(True)
+        if self.current_transport_type() == TransportType.BLE:
+            self.scan_button.setText("Escanear BLE")
+
     def _on_connect_clicked(self) -> None:
+        self.connect_button.setEnabled(False)
         if self._connected:
             self.disconnect_requested.emit()
         else:
             self.connect_requested.emit(self.build_transport_request())
 
     def _on_record_clicked(self) -> None:
+        self.record_button.setEnabled(False)
         if self._recording:
             self.stop_recording_requested.emit()
         else:
@@ -244,6 +252,7 @@ class ControlsBar(QFrame):
 
     def set_connected_state(self, connected: bool, status_text: str, device_info: str = "") -> None:
         self._connected = connected
+        self.connect_button.setEnabled(True)
         self.connect_button.setText("Desconectar" if connected else "Conectar")
         self.transport_combo.setEnabled(not connected)
         self.scenario_combo.setEnabled(not connected)
@@ -264,6 +273,7 @@ class ControlsBar(QFrame):
 
     def set_recording_state(self, recording: bool) -> None:
         self._recording = recording
+        self.record_button.setEnabled(self._connected)
         self.record_button.setText("Detener" if recording else "Grabar")
         self.record_button.setObjectName("RecordActiveButton" if recording else "")
         # Refresh QSS for dynamic objectName change

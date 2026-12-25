@@ -41,8 +41,11 @@ class SignalDecoder:
         return value
 
     def decode_gear(self, value: float) -> int:
-        """Normalize Ford 2211B3 decoded gear value to integer (0=P/N, 1..4=forward gears)."""
-        return max(0, int(round(value)))
+        """Normalize Ford 2211B3 decoded gear value to integer (0=P/N, 1..6=forward gears)."""
+        gear = int(round(value))
+        if gear < 0 or gear > 8:
+            raise ValueError(f"Marcha comandada fuera de rango plausible: {value:.2f}")
+        return gear
 
     def decode_solenoids(self, bitmask: int, signal_key: str = "solenoids") -> dict[str, bool]:
         """Expand solenoid bitmask into named SSA-SSE/TCC flags from TOML bit_labels."""

@@ -68,6 +68,7 @@ class DualAxisRpmVssPlot(pg.PlotWidget):
 
         # Gear transition markers rendered cleanly as subtle vertical ticks + top labels
         self._gear_items: list[object] = []
+        self._gear_marker_signature: list[tuple[int, int]] = []
 
         # Default physical Y ranges (strictly non-negative!)
         self._rpm_y_max = 4500.0
@@ -93,6 +94,7 @@ class DualAxisRpmVssPlot(pg.PlotWidget):
         for item in self._gear_items:
             self.removeItem(item)
         self._gear_items.clear()
+        self._gear_marker_signature.clear()
 
     def update_series(
         self,
@@ -111,15 +113,17 @@ class DualAxisRpmVssPlot(pg.PlotWidget):
         if finite_rpm.size:
             peak_rpm = float(np.max(finite_rpm))
             target_rpm_max = max(3500.0, np.ceil((peak_rpm * 1.15) / 500.0) * 500.0)
-            self._rpm_y_max = target_rpm_max
-            self.setYRange(0.0, self._rpm_y_max, padding=0.0)
+            if target_rpm_max != self._rpm_y_max:
+                self._rpm_y_max = target_rpm_max
+                self.setYRange(0.0, self._rpm_y_max, padding=0.0)
 
         finite_vss = vss[np.isfinite(vss)] if vss.size else np.array([])
         if finite_vss.size:
             peak_vss = float(np.max(finite_vss))
             target_vss_max = max(100.0, np.ceil((peak_vss * 1.18) / 20.0) * 20.0)
-            self._vss_y_max = target_vss_max
-            self.vss_viewbox.setYRange(0.0, self._vss_y_max, padding=0.0)
+            if target_vss_max != self._vss_y_max:
+                self._vss_y_max = target_vss_max
+                self.vss_viewbox.setYRange(0.0, self._vss_y_max, padding=0.0)
 
         self._sync_vss_viewbox()
 
@@ -127,26 +131,57 @@ class DualAxisRpmVssPlot(pg.PlotWidget):
             self._update_gear_markers(t, gear)
 
     def _update_gear_markers(self, t: np.ndarray, gear: np.ndarray) -> None:
-        """Place subtle amber gear-transition badges (1.ª..4.ª) cleanly near bottom of plot."""
-        self._clear_gear_markers()
-        last_g: int | None = None
+        """Place subtle amber gear-transition badges (1.ª..4.ª) only when transitions change."""
+        n = min(t.size, gear.size)
+        if n == 0:
+            if self._gear_items:
+                self._clear_gear_markers()
+            return
+
+        t_slice = t[:n]
+        g_slice = gear[:n]
+        valid_mask = np.isfinite(g_slice)
+        if not np.any(valid_mask):
+            if self._gear_items:
+                self._clear_gear_markers()
+            return
+
+        t_valid = t_slice[valid_mask]
+        g_int = np.rint(g_slice[valid_mask]).astype(np.int32)
+        pos_mask = g_int > 0
+        if not np.any(pos_mask):
+            if self._gear_items:
+                self._clear_gear_markers()
+            return
+
+        t_pos = t_valid[pos_mask]
+        g_pos = g_int[pos_mask]
+        change_indices = np.flatnonzero(np.diff(g_pos) != 0) + 1
+        candidate_indices = np.concatenate(([0], change_indices))
+
+        transitions: list[tuple[float, int]] = []
+        signature: list[tuple[int, int]] = []
         last_t = -999.0
-        for idx in range(t.size):
-            g_val = gear[idx]
-            if not np.isfinite(g_val):
-                continue
-            g_int = int(round(float(g_val)))
-            if g_int <= 0 or g_int == last_g:
-                continue
-            ts = float(t[idx])
+        for idx in candidate_indices:
+            ts = float(t_pos[idx])
+            gear_num = int(g_pos[idx])
             if (ts - last_t) < 0.4:
-                last_g = g_int
                 continue
+            transitions.append((ts, gear_num))
+            signature.append((int(round(ts * 100.0)), gear_num))
+            last_t = ts
+
+        if signature == self._gear_marker_signature:
+            return
+
+        self._clear_gear_markers()
+        self._gear_marker_signature = signature
+        for ts, gear_num in transitions:
             line = pg.InfiniteLine(
                 pos=ts,
                 angle=90,
                 pen=pg.mkPen(COLORS["amber"], width=1, style=Qt.PenStyle.DotLine),
-                label=f"{g_int}.ª",
+                label=f"{gear_num}.ª",
                 labelOpts={
                     "position": 0.10,
                     "color": COLORS["amber"],
@@ -155,5 +190,3 @@ class DualAxisRpmVssPlot(pg.PlotWidget):
             )
             self.addItem(line)
             self._gear_items.append(line)
-            last_g = g_int
-            last_t = ts

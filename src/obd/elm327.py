@@ -103,10 +103,20 @@ def _parse_ath0_indexed_multiframe(lines: list[str], raw_response: str) -> bytes
         match = _INDEXED_LINE_RE.match(line)
         if not match:
             continue
+        frame_seq = int(match.group(1), 16)
+        # If a second ECU begins a fresh '0:' sequence on functional requests, keep first ECU only
+        if frame_seq == 0 and assembled:
+            break
         assembled.extend(_tokens_to_bytes(match.group(2)))
 
     if not assembled:
         raise ObdProtocolError(f"No se pudieron ensamblar tramas ISO-TP en '{raw_response}'")
+
+    if expected_len is not None and len(assembled) < expected_len:
+        raise ObdProtocolError(
+            f"Trama ISO-TP truncada: esperaba {expected_len} bytes, recibió {len(assembled)} "
+            f"en '{raw_response}'"
+        )
 
     payload = bytes(assembled[:expected_len]) if expected_len is not None else bytes(assembled)
     _check_negative_response(payload, raw_response)
@@ -140,6 +150,10 @@ def _parse_ath1_can_frames(lines: list[str], raw_response: str) -> bytes:
     # Single Frame (PCI = 0x0N)
     if pci_type == 0x0:
         length = first[0] & 0x0F
+        if len(first) < 1 + length:
+            raise ObdProtocolError(
+                f"Trama CAN simple truncada: esperaba {length} bytes, recibió {len(first) - 1}"
+            )
         payload = first[1 : 1 + length]
         _check_negative_response(payload, raw_response)
         return payload
@@ -152,6 +166,10 @@ def _parse_ath1_can_frames(lines: list[str], raw_response: str) -> bytes:
             if not cf or ((cf[0] & 0xF0) >> 4) != 0x2:
                 continue
             assembled.extend(cf[1:])
+        if len(assembled) < total_len:
+            raise ObdProtocolError(
+                f"Trama CAN ISO-TP truncada: esperaba {total_len} bytes, recibió {len(assembled)}"
+            )
         payload = bytes(assembled[:total_len])
         _check_negative_response(payload, raw_response)
         return payload
@@ -162,9 +180,15 @@ def _parse_ath1_can_frames(lines: list[str], raw_response: str) -> bytes:
     return payload
 
 
-def parse_obd_response(raw_response: str) -> bytes:
+def parse_obd_response(raw_response: str, sent_command: str | None = None) -> bytes:
     """Parse ELM327/STN response (ATH0 single/multi-frame or ATH1 ISO-TP) into payload bytes."""
     lines = _strip_noise_lines(raw_response)
+
+    # Strip echoed command line if an ELM327 clone ignored ATE0
+    if sent_command and len(lines) > 1:
+        sent_compact = sent_command.replace(" ", "").upper()
+        if lines[0].replace(" ", "") == sent_compact:
+            lines = lines[1:]
 
     # Case 1: ATH0 indexed multi-frame ('00F' + '0: ...' / '1: ...')
     if any(_INDEXED_LINE_RE.match(line) for line in lines):
@@ -193,6 +217,7 @@ class Elm327Client:
         self.transport = transport
         self._current_tx_header: str = "7DF"
         self._current_rx_filter: str | None = None
+        self._current_timeout_hex: str = "19"
         self._capabilities: AdapterCapabilities | None = None
         self._header_switches: int = 0
 
@@ -203,6 +228,10 @@ class Elm327Client:
     @property
     def current_tx_header(self) -> str:
         return self._current_tx_header
+
+    @property
+    def current_timeout_hex(self) -> str:
+        return self._current_timeout_hex
 
     @property
     def header_switches(self) -> int:
@@ -233,7 +262,8 @@ class Elm327Client:
         if adaptive_timing:
             await self.transport.send_command("ATAT1", timeout=1.0)
         if timeout_hex:
-            await self.transport.send_command(f"ATST {timeout_hex.upper()}", timeout=1.0)
+            self._current_timeout_hex = timeout_hex.strip().upper()
+            await self.transport.send_command(f"ATST {self._current_timeout_hex}", timeout=1.0)
 
         proto_desc = await self.transport.send_command("ATDP", timeout=1.0)
         voltage = await self._read_voltage()
@@ -251,6 +281,15 @@ class Elm327Client:
             battery_voltage=voltage,
         )
         return self._capabilities
+
+    async def set_can_timeout(self, timeout_hex: str) -> None:
+        """Adjust ELM327 ATST CAN response timeout (1 unit = 4 ms) when changed."""
+        norm = timeout_hex.strip().upper()
+        if not norm or norm == self._current_timeout_hex:
+            return
+        resp = await self.transport.send_command(f"ATST {norm}", timeout=1.0)
+        if "?" not in resp and "ERROR" not in resp.upper():
+            self._current_timeout_hex = norm
 
     async def _read_voltage(self) -> float | None:
         try:
@@ -279,8 +318,9 @@ class Elm327Client:
             norm_filter = rx_filter.strip().upper().zfill(3) if rx_filter else None
             if norm_filter != self._current_rx_filter:
                 cmd = f"ATCRA {norm_filter}" if norm_filter else "ATAR"
-                await self.transport.send_command(cmd, timeout=1.0)
-                self._current_rx_filter = norm_filter
+                resp = await self.transport.send_command(cmd, timeout=1.0)
+                if "?" not in resp and "ERROR" not in resp.upper():
+                    self._current_rx_filter = norm_filter
 
     async def request_raw(
         self,
@@ -300,5 +340,6 @@ class Elm327Client:
         timeout: float = 1.5,
     ) -> bytes:
         """Send an OBD/UDS command and return reassembled ISO-TP payload bytes."""
-        raw = await self.request_raw(command, tx_header=tx_header, timeout=timeout)
-        return parse_obd_response(raw)
+        cmd = command.strip().upper()
+        raw = await self.request_raw(cmd, tx_header=tx_header, timeout=timeout)
+        return parse_obd_response(raw, sent_command=cmd)

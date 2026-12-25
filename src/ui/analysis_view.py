@@ -36,15 +36,57 @@ from ui.plot_helpers import DualAxisRpmVssPlot
 from ui.theme import COLORS
 
 
+class _SessionListWorker(QObject):
+    """List SQLite WAL session summaries off the Qt main thread."""
+
+    listed = Signal(list)  # list[SessionSummary]
+    failed = Signal(str)
+
+    def __init__(self, db_path: Path, parent=None) -> None:
+        super().__init__(parent)
+        self.db_path = db_path
+        self._thread: threading.Thread | None = None
+
+    def isRunning(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    def wait(self, timeout_ms: int = 2500) -> bool:
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=timeout_ms / 1000.0)
+        return not self.isRunning()
+
+    def start(self) -> None:
+        if self.isRunning():
+            return
+        self._thread = threading.Thread(
+            target=self._run,
+            name="focusscan-session-list",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def _run(self) -> None:
+        try:
+            if not self.db_path.is_file():
+                self.listed.emit([])
+                return
+            with StorageReader(self.db_path) as reader:
+                summaries = reader.list_sessions()
+            self.listed.emit(summaries)
+        except Exception as exc:
+            self.failed.emit(f"Error listando sesiones SQLite: {exc}")
+
+
 class _SessionLoadWorker(QObject):
     """Load SQLite WAL or Apache Parquet session and run 4F27E analysis off the Qt thread."""
 
-    loaded = Signal(object, list)  # SessionAnalysisResult, list[TelemetrySample]
-    failed = Signal(str)
+    loaded = Signal(int, object, list)  # request_id, SessionAnalysisResult, list[TelemetrySample]
+    failed = Signal(int, str)  # request_id, error
 
     def __init__(
         self,
         config: FocusScanConfig,
+        request_id: int = 0,
         db_path: Path | None = None,
         session_id: str | None = None,
         parquet_samples_path: Path | None = None,
@@ -52,6 +94,7 @@ class _SessionLoadWorker(QObject):
     ) -> None:
         super().__init__(parent)
         self.config = config
+        self.request_id = request_id
         self.db_path = db_path
         self.session_id = session_id
         self.parquet_samples_path = parquet_samples_path
@@ -100,9 +143,9 @@ class _SessionLoadWorker(QObject):
                 vehicle=self.config.vehicle,
                 source_label=source_label,
             )
-            self.loaded.emit(analysis, samples)
+            self.loaded.emit(self.request_id, analysis, samples)
         except Exception as exc:
-            self.failed.emit(f"Error cargando sesión: {exc}")
+            self.failed.emit(self.request_id, f"Error cargando sesión: {exc}")
 
 
 class _ReportExportWorker(QObject):
@@ -159,6 +202,7 @@ class AnalysisView(QWidget):
 
     analysis_ready = Signal(object)  # SessionAnalysisResult
     report_exported = Signal(object)  # DiagnosticExportResult
+    sessions_refreshed = Signal(list)  # list[SessionSummary]
     status_message = Signal(str)
 
     def __init__(
@@ -177,6 +221,8 @@ class AnalysisView(QWidget):
         self._current_samples: list[TelemetrySample] = []
         self._overlay_items: list[tuple[pg.PlotWidget, object]] = []
         self._row_focus_times: list[tuple[float, str]] = []
+        self._load_request_seq: int = 0
+        self._list_worker: _SessionListWorker | None = None
         self._load_worker: _SessionLoadWorker | None = None
         self._report_worker: _ReportExportWorker | None = None
 
@@ -203,7 +249,7 @@ class AnalysisView(QWidget):
 
         self.refresh_button = QPushButton("Refrescar")
         self.refresh_button.setObjectName("CompactButton")
-        self.refresh_button.clicked.connect(self.refresh_sessions)
+        self.refresh_button.clicked.connect(self.refresh_sessions_async)
         tb_layout.addWidget(self.refresh_button)
 
         self.open_parquet_button = QPushButton("Abrir Parquet...")
@@ -335,32 +381,23 @@ class AnalysisView(QWidget):
         splitter.setSizes([820, 420])
         root.addWidget(splitter, stretch=1)
 
-        self.refresh_sessions()
+        self.refresh_sessions_async()
 
     @property
     def current_analysis(self) -> SessionAnalysisResult | None:
         return self._current_analysis
 
-    def refresh_sessions(self) -> list[SessionSummary]:
-        """Populate session dropdown from SQLite WAL database if present."""
+    def _apply_session_summaries(self, summaries: list[SessionSummary]) -> None:
         self.session_combo.clear()
         if not self.db_path.is_file():
             self.session_combo.addItem("(Sin sesiones SQLite aún)", "")
             self.load_sqlite_button.setEnabled(False)
-            return []
-
-        try:
-            with StorageReader(self.db_path) as reader:
-                summaries = reader.list_sessions()
-        except Exception as exc:
-            self.status_message.emit(f"Error listando sesiones SQLite: {exc}")
-            self.load_sqlite_button.setEnabled(False)
-            return []
+            return
 
         if not summaries:
             self.session_combo.addItem("(Base SQLite vacía)", "")
             self.load_sqlite_button.setEnabled(False)
-            return []
+            return
 
         for s in summaries:
             dt_txt = datetime.fromtimestamp(s.meta.started_at_utc_ms / 1000.0, tz=UTC).strftime(
@@ -373,6 +410,52 @@ class AnalysisView(QWidget):
             )
             self.session_combo.addItem(label, s.meta.session_id)
         self.load_sqlite_button.setEnabled(True)
+
+    def refresh_sessions_async(self) -> None:
+        """Refresh SQLite WAL session dropdown in a background thread (never blocks Qt UI)."""
+        if self._list_worker is not None and self._list_worker.isRunning():
+            return
+        self.refresh_button.setEnabled(False)
+        worker = _SessionListWorker(db_path=self.db_path, parent=self)
+        worker.listed.connect(self._on_sessions_listed)
+        worker.failed.connect(self._on_sessions_list_failed)
+        self._list_worker = worker
+        worker.start()
+
+    def _cleanup_list_worker(self) -> None:
+        if self._list_worker is not None:
+            self._list_worker.wait(2000)
+            self._list_worker.deleteLater()
+            self._list_worker = None
+        self.refresh_button.setEnabled(True)
+
+    def _on_sessions_listed(self, summaries: list[SessionSummary]) -> None:
+        self._cleanup_list_worker()
+        self._apply_session_summaries(summaries)
+        self.sessions_refreshed.emit(summaries)
+
+    def _on_sessions_list_failed(self, err: str) -> None:
+        self._cleanup_list_worker()
+        self.session_combo.clear()
+        self.session_combo.addItem("(Error leyendo SQLite)", "")
+        self.load_sqlite_button.setEnabled(False)
+        self.status_message.emit(err)
+
+    def refresh_sessions(self) -> list[SessionSummary]:
+        """Synchronously populate session dropdown from SQLite WAL (for CLI/tests)."""
+        if not self.db_path.is_file():
+            self._apply_session_summaries([])
+            return []
+
+        try:
+            with StorageReader(self.db_path) as reader:
+                summaries = reader.list_sessions()
+        except Exception as exc:
+            self.status_message.emit(f"Error listando sesiones SQLite: {exc}")
+            self.load_sqlite_button.setEnabled(False)
+            return []
+
+        self._apply_session_summaries(summaries)
         return summaries
 
     def load_selected_sqlite_session(self) -> None:
@@ -399,18 +482,31 @@ class AnalysisView(QWidget):
         if file_path:
             self.load_parquet_file(file_path)
 
+    def _cleanup_load_worker(self) -> None:
+        if self._load_worker is not None:
+            self._load_worker.wait(2000)
+            self._load_worker.deleteLater()
+            self._load_worker = None
+
     def _start_load_worker(
         self,
         db_path: Path | None = None,
         session_id: str | None = None,
         parquet_samples_path: Path | None = None,
     ) -> None:
-        if self._load_worker is not None and self._load_worker.isRunning():
-            self._load_worker.wait(2000)
+        if self._load_worker is not None:
+            if self._load_worker.isRunning():
+                self._load_worker.wait(2000)
+            if not self._load_worker.isRunning():
+                self._load_worker.deleteLater()
+                self._load_worker = None
 
+        self._load_request_seq += 1
+        req_id = self._load_request_seq
         self.status_message.emit("Cargando y analizando sesión 4F27E...")
         worker = _SessionLoadWorker(
             config=self.config,
+            request_id=req_id,
             db_path=db_path,
             session_id=session_id,
             parquet_samples_path=parquet_samples_path,
@@ -426,15 +522,25 @@ class AnalysisView(QWidget):
             plot.removeItem(item)
         self._overlay_items.clear()
 
+    def _clear_all_plots(self) -> None:
+        self.plot_rpm_vss.clear_curves()
+        for curve in (self.curve_ratio, self.curve_tps, self.curve_tft, self.curve_ect):
+            curve.setData([], [])
+
     def _add_overlay(self, plot: pg.PlotWidget, item: object) -> None:
         plot.addItem(item)
         self._overlay_items.append((plot, item))
 
     def _on_session_loaded(
         self,
+        request_id: int,
         analysis: SessionAnalysisResult,
         samples: list[TelemetrySample],
     ) -> None:
+        if request_id != self._load_request_seq:
+            return
+        self._cleanup_load_worker()
+
         self._current_analysis = analysis
         self._current_samples = samples
         self._clear_overlays()
@@ -443,7 +549,11 @@ class AnalysisView(QWidget):
 
         ordered = sorted(samples, key=lambda s: s.ts_mono_ms)
         if not ordered:
+            self._clear_all_plots()
             self.summary_banner.setText("La sesión seleccionada no tiene muestras.")
+            self.detail_box.setPlainText("\n".join(f"• {n}" for n in analysis.diagnostic_notes))
+            self.reset_zoom_button.setEnabled(False)
+            self.export_report_button.setEnabled(False)
             self.analysis_ready.emit(analysis)
             return
 
@@ -623,6 +733,12 @@ class AnalysisView(QWidget):
         self.plot_rpm_vss.setXRange(0.0, dur, padding=0.02)
         self.plot_rpm_vss._sync_vss_viewbox()
 
+    def _cleanup_report_worker(self) -> None:
+        if self._report_worker is not None:
+            self._report_worker.wait(2000)
+            self._report_worker.deleteLater()
+            self._report_worker = None
+
     def export_current_report(self) -> None:
         if self._current_analysis is None:
             return
@@ -642,6 +758,7 @@ class AnalysisView(QWidget):
         worker.start()
 
     def _on_report_exported(self, result: DiagnosticExportResult) -> None:
+        self._cleanup_report_worker()
         self.export_report_button.setEnabled(True)
         self.status_message.emit(
             f"Reporte guardado: {result.markdown_path.name} "
@@ -650,13 +767,21 @@ class AnalysisView(QWidget):
         self.report_exported.emit(result)
 
     def _on_report_failed(self, err: str) -> None:
+        self._cleanup_report_worker()
         self.export_report_button.setEnabled(True)
         self.status_message.emit(err)
 
-    def _on_load_failed(self, err: str) -> None:
+    def _on_load_failed(self, request_id: int, err: str) -> None:
+        if request_id != self._load_request_seq:
+            return
+        self._cleanup_load_worker()
         self.status_message.emit(err)
 
     def shutdown(self) -> None:
-        for w in (self._load_worker, self._report_worker):
-            if w is not None and w.isRunning():
-                w.wait(2500)
+        for attr in ("_list_worker", "_load_worker", "_report_worker"):
+            w = getattr(self, attr)
+            if w is not None:
+                if w.isRunning():
+                    w.wait(2500)
+                w.deleteLater()
+                setattr(self, attr, None)

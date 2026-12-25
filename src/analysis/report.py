@@ -8,11 +8,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-import pyarrow.parquet as pq
-
 from analysis.ratios import SessionAnalysisResult
 from models import EventType, TelemetrySample
-from storage.parquet_export import _samples_to_table
+from storage.parquet_export import _samples_to_table, write_parquet_atomic
 
 
 @dataclass(slots=True)
@@ -92,10 +90,11 @@ def render_markdown_report(analysis: SessionAnalysisResult) -> str:
         lines.append("| :--- | :--- | ---: | ---: | ---: | ---: | ---: | :--- |")
         for a in analysis.anomalies:
             tft_s = f"{a.tft_at_peak_c:.1f}" if a.tft_at_peak_c is not None else "N/D"
+            gear_s = f"{a.gear_cmd}.ª" if a.gear_cmd > 0 else "N/D"
             dtcs_s = ", ".join(a.related_dtc_codes) if a.related_dtc_codes else "—"
             lines.append(
                 f"| `{a.anomaly_id}` | `{a.anomaly_type}` | "
-                f"{a.start_rel_s:.1f}–{a.end_rel_s:.1f} | {a.gear_cmd}.ª | "
+                f"{a.start_rel_s:.1f}–{a.end_rel_s:.1f} | {gear_s} | "
                 f"{a.peak_ratio:.1f} (nom {a.nominal_ratio:.1f}) | +{a.excess_slip_pct:.0f}% | "
                 f"{tft_s} | {dtcs_s} |"
             )
@@ -145,7 +144,7 @@ def export_fault_windows_parquet(
     out_dir.mkdir(parents=True, exist_ok=True)
     out_path = out_dir / f"session_{analysis.meta.session_id}_fault_windows.parquet"
     table = _samples_to_table(selected, analysis.meta)
-    pq.write_table(table, out_path, compression=compression)
+    write_parquet_atomic(table, out_path, compression=compression)
     return out_path, len(selected)
 
 

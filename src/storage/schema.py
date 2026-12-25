@@ -93,6 +93,29 @@ def open_wal_connection(db_path: Path | str) -> sqlite3.Connection:
     return conn
 
 
+def open_readonly_connection(db_path: Path | str) -> sqlite3.Connection:
+    """Open an existing SQLite database in read-only mode without mutating or creating files."""
+    path = Path(db_path).expanduser()
+    if not path.is_file():
+        raise FileNotFoundError(f"Base de datos SQLite no encontrada: {path}")
+    uri = f"{path.resolve().as_uri()}?mode=ro"
+    try:
+        conn = sqlite3.connect(uri, uri=True, timeout=10.0, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=5000;")
+        conn.execute("PRAGMA query_only=ON;")
+        # Trigger lightweight schema probe to detect read-only directory WAL-shm failure
+        conn.execute("SELECT 1 FROM sqlite_master LIMIT 1;").fetchone()
+        return conn
+    except sqlite3.OperationalError:
+        # Fallback for read-only mounted media where SQLite cannot create -shm files
+        imm_uri = f"{path.resolve().as_uri()}?mode=ro&immutable=1"
+        conn = sqlite3.connect(imm_uri, uri=True, timeout=10.0, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only=ON;")
+        return conn
+
+
 def initialize_database(conn: sqlite3.Connection) -> None:
     """Create normalized FocusScan tables and indexes if they do not exist."""
     conn.execute("BEGIN")
@@ -101,5 +124,6 @@ def initialize_database(conn: sqlite3.Connection) -> None:
             conn.execute(stmt)
         conn.execute("COMMIT")
     except Exception:
-        conn.execute("ROLLBACK")
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
         raise

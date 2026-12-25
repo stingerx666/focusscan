@@ -22,7 +22,7 @@ from models import (
     new_id,
     now_timestamps,
 )
-from obd.dtc import read_all_dtcs
+from obd.dtc import TransmissionDtcScanResult, read_transmission_dtcs
 from obd.ecus import (
     DetectedEcuProfile,
     autodetect_transmission_ecu,
@@ -31,7 +31,7 @@ from obd.ecus import (
 from obd.elm327 import AdapterCapabilities, Elm327Client, ObdProtocolError
 from obd.pids import SignalDecoder
 from storage.writer import StorageWriter
-from transport.base import TransportError
+from transport.base import TransportError, TransportNotConnectedError
 
 
 @dataclass(slots=True)
@@ -49,7 +49,7 @@ class SchedulerMetrics:
 class _PriorityDtcRequest:
     trigger: str
     event: SessionEvent | None
-    future: asyncio.Future[list[DtcRecord]]
+    future: asyncio.Future[TransmissionDtcScanResult]
 
 
 @dataclass(slots=True)
@@ -67,7 +67,7 @@ class PollingScheduler:
       plus optional extended DIDs enabled in the active polling profile.
     - Low priority (every 2-5 s): TFT (221674 or fallback 221E1C) and ECT (0105).
     - Atomic fault interrupt: pauses polling immediately, records manual fault event,
-      scans Mode 03 + Mode 07 + UDS 19 02 FF on both PCM (7E0) and TCM (7E1),
+      scans Mode 03 + Mode 07 + Mode 0A + UDS 19 02 + KWP 18 00 on PCM (7E0) and TCM (7E1),
       flushes to SQLite WAL, and resumes polling seamlessly.
     """
 
@@ -100,9 +100,10 @@ class PollingScheduler:
         self._low_plan: list[tuple[str, str]] = []
 
         self._last_low_poll_mono: float = 0.0
-        self._cached_low_values: dict[str, float] = {}
+        self._cached_low_values: dict[str, tuple[float, float]] = {}
         self._cycle_timestamps: deque[float] = deque(maxlen=25)
         self._metrics = SchedulerMetrics()
+        self._consecutive_transport_error_cycles: int = 0
 
         self._running = False
         self._stop_event = asyncio.Event()
@@ -161,10 +162,29 @@ class PollingScheduler:
 
     def _ecu_scan_targets(self) -> tuple[str, ...]:
         veh = self.config.vehicle
-        targets = [veh.pcm_tx, veh.tcm_tx]
+        targets = [veh.tcm_tx, veh.pcm_tx]
         if self._detected_ecu and self._detected_ecu.trans_tx not in targets:
             targets.append(self._detected_ecu.trans_tx)
         return tuple(targets)
+
+    def _get_fresh_low_value(self, key: str | None, now_mono: float) -> float | None:
+        """Return cached low-priority reading only if not stale (>4 intervals / 15 s)."""
+        if not key:
+            return None
+        entry = self._cached_low_values.get(key)
+        if entry is None:
+            return None
+        val, updated_at = entry
+        max_age_s = max(15.0, self._profile.low_priority_interval_s * 4.0)
+        if (now_mono - updated_at) > max_age_s:
+            return None
+        return val
+
+    def _fail_pending_priority_requests(self, reason: str) -> None:
+        while not self._priority_queue.empty():
+            req = self._priority_queue.get_nowait()
+            if not req.future.done():
+                req.future.set_exception(RuntimeError(reason))
 
     async def prepare_session(
         self,
@@ -192,6 +212,7 @@ class PollingScheduler:
         self._cached_low_values.clear()
         self._cycle_timestamps.clear()
         self._metrics = SchedulerMetrics()
+        self._consecutive_transport_error_cycles = 0
 
         ts_mono, ts_utc = now_timestamps()
         meta = SessionMeta(
@@ -205,7 +226,6 @@ class PollingScheduler:
             polling_profile=self._profile.key,
             notes=notes,
         )
-        self._session_meta = meta
 
         start_event = SessionEvent(
             session_id=meta.session_id,
@@ -219,18 +239,22 @@ class PollingScheduler:
         if self.writer is not None:
             self.writer.start_session(meta)
             self.writer.enqueue_event(start_event)
+        self._session_meta = meta
         if self._on_event is not None:
             self._on_event(start_event)
 
-        initial_dtcs = await read_all_dtcs(
+        scan_res = await read_transmission_dtcs(
             self.client,
             session_id=meta.session_id,
             trigger=DtcTrigger.SESSION_START,
             event_id=start_event.event_id,
             ecus=self._ecu_scan_targets(),
         )
-        if initial_dtcs and self.writer is not None:
-            self.writer.enqueue_dtcs(initial_dtcs)
+        initial_dtcs = scan_res.all_records
+        if self.writer is not None:
+            if initial_dtcs:
+                self.writer.enqueue_dtcs(initial_dtcs)
+            self.writer.flush(timeout=3.0)
         if self._on_dtc_snapshot is not None:
             self._on_dtc_snapshot(DtcTrigger.SESSION_START, initial_dtcs)
 
@@ -271,6 +295,9 @@ class PollingScheduler:
                 await self._loop_task
             self._loop_task = None
 
+        # Never leave callers awaiting a priority DTC future after loop exit
+        self._fail_pending_priority_requests("Sesión detenida antes de completar el snapshot DTC")
+
         end_dtcs: list[DtcRecord] = []
         meta = self._session_meta
         if meta is not None:
@@ -289,17 +316,22 @@ class PollingScheduler:
                 self._on_event(end_event)
 
             if self.client.transport.is_connected:
-                end_dtcs = await read_all_dtcs(
-                    self.client,
-                    session_id=meta.session_id,
-                    trigger=DtcTrigger.SESSION_END,
-                    event_id=end_event.event_id,
-                    ecus=self._ecu_scan_targets(),
-                )
-                if end_dtcs and self.writer is not None:
-                    self.writer.enqueue_dtcs(end_dtcs)
-                if self._on_dtc_snapshot is not None:
-                    self._on_dtc_snapshot(DtcTrigger.SESSION_END, end_dtcs)
+                try:
+                    scan_res = await read_transmission_dtcs(
+                        self.client,
+                        session_id=meta.session_id,
+                        trigger=DtcTrigger.SESSION_END,
+                        event_id=end_event.event_id,
+                        ecus=self._ecu_scan_targets(),
+                    )
+                    end_dtcs = scan_res.all_records
+                    if end_dtcs and self.writer is not None:
+                        self.writer.enqueue_dtcs(end_dtcs)
+                    if self._on_dtc_snapshot is not None:
+                        self._on_dtc_snapshot(DtcTrigger.SESSION_END, end_dtcs)
+                except TransportError as exc:
+                    if self._on_error is not None:
+                        self._on_error(exc)
 
             if self.writer is not None:
                 self.writer.end_session(meta.session_id, ended_at_utc_ms=ts_utc, notes=notes)
@@ -313,7 +345,7 @@ class PollingScheduler:
         source: str = EventSource.TOUCH,
         notes: str = "",
     ) -> tuple[SessionEvent, list[DtcRecord]]:
-        """Atomically mark a manual fault event and run immediate Mode 03/07/UDS DTC scan."""
+        """Atomically mark a manual fault event and run immediate Mode 03/07/0A/UDS/KWP scan."""
         if self._session_meta is None:
             raise RuntimeError("No hay una sesión activa para marcar falla")
 
@@ -332,30 +364,30 @@ class PollingScheduler:
         if self._on_event is not None:
             self._on_event(event)
 
-        if self._running and self._loop_task is not None:
+        if self._running and self._loop_task is not None and not self._loop_task.done():
             loop = asyncio.get_running_loop()
-            fut: asyncio.Future[list[DtcRecord]] = loop.create_future()
+            fut: asyncio.Future[TransmissionDtcScanResult] = loop.create_future()
             await self._priority_queue.put(
                 _PriorityDtcRequest(trigger=DtcTrigger.MANUAL_FAULT, event=event, future=fut)
             )
-            dtcs = await fut
-            return event, dtcs
+            scan_res = await fut
+            return event, scan_res.all_records
 
         # If called synchronously outside continuous loop (e.g. deterministic step test)
-        dtcs = await self._execute_dtc_scan(trigger=DtcTrigger.MANUAL_FAULT, event=event)
-        return event, dtcs
+        scan_res = await self._execute_dtc_scan(trigger=DtcTrigger.MANUAL_FAULT, event=event)
+        return event, scan_res.all_records
 
-    async def scan_dtcs_now(
+    async def scan_transmission_dtcs_now(
         self,
         trigger: str = DtcTrigger.MANUAL_SCAN,
-    ) -> list[DtcRecord]:
-        """Run an on-demand TCM/PCM DTC scan atomically without disrupting live polling."""
+    ) -> TransmissionDtcScanResult:
+        """Run an on-demand TCM/PCM DTC scan atomically and return full scan metadata."""
         if self._session_meta is None:
             raise RuntimeError("No hay una sesión activa en PollingScheduler")
 
-        if self._running and self._loop_task is not None:
+        if self._running and self._loop_task is not None and not self._loop_task.done():
             loop = asyncio.get_running_loop()
-            fut: asyncio.Future[list[DtcRecord]] = loop.create_future()
+            fut: asyncio.Future[TransmissionDtcScanResult] = loop.create_future()
             await self._priority_queue.put(
                 _PriorityDtcRequest(trigger=trigger, event=None, future=fut)
             )
@@ -363,34 +395,52 @@ class PollingScheduler:
 
         return await self._execute_dtc_scan(trigger=trigger, event=None)
 
+    async def scan_dtcs_now(
+        self,
+        trigger: str = DtcTrigger.MANUAL_SCAN,
+    ) -> list[DtcRecord]:
+        """Run an on-demand TCM/PCM DTC scan atomically without disrupting live polling."""
+        scan_res = await self.scan_transmission_dtcs_now(trigger=trigger)
+        return scan_res.all_records
+
     async def _execute_dtc_scan(
         self,
         trigger: str,
         event: SessionEvent | None,
-    ) -> list[DtcRecord]:
+    ) -> TransmissionDtcScanResult:
         assert self._session_meta is not None
-        records = await read_all_dtcs(
-            self.client,
-            session_id=self._session_meta.session_id,
-            trigger=trigger,
-            event_id=event.event_id if event is not None else None,
-            ecus=self._ecu_scan_targets(),
-        )
+        try:
+            scan_res = await read_transmission_dtcs(
+                self.client,
+                session_id=self._session_meta.session_id,
+                trigger=trigger,
+                event_id=event.event_id if event is not None else None,
+                ecus=self._ecu_scan_targets(),
+            )
+        finally:
+            # Always flush manual fault marker immediately even if DTC scan fails or finds 0 DTCs
+            if event is not None and self.writer is not None and self.writer.is_running:
+                with contextlib.suppress(Exception):
+                    self.writer.flush(timeout=3.0)
+
+        records = scan_res.all_records
         self._metrics.fault_snapshots_taken += 1
-        if records and self.writer is not None:
-            self.writer.enqueue_dtcs(records)
-            self.writer.flush(timeout=3.0)
+        if self.writer is not None and self.writer.is_running:
+            if records:
+                self.writer.enqueue_dtcs(records)
+            if records or event is not None:
+                self.writer.flush(timeout=3.0)
         if self._on_dtc_snapshot is not None:
             self._on_dtc_snapshot(trigger, records)
-        return records
+        return scan_res
 
     async def _drain_priority_requests(self) -> None:
         while not self._priority_queue.empty():
             req = self._priority_queue.get_nowait()
             try:
-                records = await self._execute_dtc_scan(trigger=req.trigger, event=req.event)
+                scan_res = await self._execute_dtc_scan(trigger=req.trigger, event=req.event)
                 if not req.future.done():
-                    req.future.set_result(records)
+                    req.future.set_result(scan_res)
             except Exception as exc:
                 if not req.future.done():
                     req.future.set_exception(exc)
@@ -406,17 +456,39 @@ class PollingScheduler:
         cycle_start = time.monotonic()
         values: dict[str, float] = {}
         extra: dict[str, float] = {}
+        high_plan = list(self._high_plan)
+        low_plan = list(self._low_plan)
+        cycle_transport_errors = 0
+        last_transport_exc: TransportError | None = None
 
         # High-frequency signals (every cycle)
-        for sig_key, tx_hdr in self._high_plan:
+        for sig_key, tx_hdr in high_plan:
             if not self._priority_queue.empty():
                 await self._drain_priority_requests()
             try:
                 values[sig_key] = await self.decoder.read_signal(
                     self.client, sig_key, tx_header=tx_hdr
                 )
-            except (ObdProtocolError, TransportError, ValueError):
+            except TransportNotConnectedError:
+                raise
+            except TransportError as exc:
                 self._metrics.signal_errors += 1
+                cycle_transport_errors += 1
+                last_transport_exc = exc
+            except (ObdProtocolError, ValueError):
+                self._metrics.signal_errors += 1
+
+        # Alert if every single high-priority read failed at the transport layer consecutively
+        if high_plan and not values and cycle_transport_errors == len(high_plan):
+            self._consecutive_transport_error_cycles += 1
+            if (
+                self._consecutive_transport_error_cycles % 5 == 0
+                and last_transport_exc is not None
+                and self._on_error is not None
+            ):
+                self._on_error(last_transport_exc)
+        else:
+            self._consecutive_transport_error_cycles = 0
 
         # Low-frequency signals (TFT, ECT) every low_priority_interval_s seconds
         now_mono = time.monotonic()
@@ -425,27 +497,35 @@ class PollingScheduler:
             or self._last_low_poll_mono == 0.0
             or (now_mono - self._last_low_poll_mono) >= self._profile.low_priority_interval_s
         )
-        if low_due and self._low_plan:
-            for sig_key, tx_hdr in self._low_plan:
+        if low_due and low_plan:
+            for sig_key, tx_hdr in low_plan:
                 if not self._priority_queue.empty():
                     await self._drain_priority_requests()
                 try:
                     val = await self.decoder.read_signal(self.client, sig_key, tx_header=tx_hdr)
-                    self._cached_low_values[sig_key] = val
+                    self._cached_low_values[sig_key] = (val, time.monotonic())
+                except TransportNotConnectedError:
+                    raise
                 except (ObdProtocolError, TransportError, ValueError):
                     self._metrics.signal_errors += 1
             self._last_low_poll_mono = time.monotonic()
 
-        # Merge cached low-frequency thermal signals
+        # Merge fresh cached low-frequency thermal signals (expire if sensor stops responding)
+        sample_now = time.monotonic()
         tft_key = self._detected_ecu.tft_signal_key
-        tft_c = self._cached_low_values.get(tft_key) if tft_key else None
-        ect_c = self._cached_low_values.get("ect")
+        tft_c = self._get_fresh_low_value(tft_key, sample_now)
+        ect_c = self._get_fresh_low_value("ect", sample_now)
 
         rpm = values.get("rpm")
         vss = values.get("vss")
         ratio = self.decoder.compute_rpm_vss_ratio(rpm, vss)
         gear_val = values.get("gear_cmd")
-        gear_cmd = self.decoder.decode_gear(gear_val) if gear_val is not None else None
+        gear_cmd: int | None = None
+        if gear_val is not None:
+            try:
+                gear_cmd = self.decoder.decode_gear(gear_val)
+            except ValueError:
+                self._metrics.signal_errors += 1
         sol_val = values.get("solenoids")
         solenoids_mask = int(round(sol_val)) if sol_val is not None else None
 
@@ -459,10 +539,18 @@ class PollingScheduler:
             "oss",
             "epc",
             "solenoids",
+            "ect",
+            self.config.tft_calibration.primary_signal,
+            self.config.tft_calibration.fallback_signal,
         }
         for k, v in values.items():
             if k not in known_keys:
                 extra[k] = v
+        for k, _hdr in low_plan:
+            if k not in known_keys:
+                fresh_val = self._get_fresh_low_value(k, sample_now)
+                if fresh_val is not None:
+                    extra[k] = fresh_val
 
         ts_mono, ts_utc = now_timestamps()
         sample = TelemetrySample(
@@ -506,14 +594,23 @@ class PollingScheduler:
         return sample
 
     async def _polling_loop(self) -> None:
-        while not self._stop_event.is_set():
-            try:
-                await self.poll_once()
-                # Yield control briefly so UI / fault interrupt coroutines execute promptly
-                await asyncio.sleep(0)
-            except asyncio.CancelledError:
-                break
-            except Exception as exc:
-                if self._on_error is not None:
-                    self._on_error(exc)
-                await asyncio.sleep(0.05)
+        try:
+            while not self._stop_event.is_set():
+                try:
+                    await self.poll_once()
+                    # Yield control briefly so UI / fault interrupt coroutines execute promptly
+                    await asyncio.sleep(0)
+                except asyncio.CancelledError:
+                    break
+                except TransportNotConnectedError as exc:
+                    self._running = False
+                    self._stop_event.set()
+                    if self._on_error is not None:
+                        self._on_error(exc)
+                    break
+                except Exception as exc:
+                    if self._on_error is not None:
+                        self._on_error(exc)
+                    await asyncio.sleep(0.05)
+        finally:
+            self._fail_pending_priority_requests("El bucle de sondeo OBD2 finalizó")

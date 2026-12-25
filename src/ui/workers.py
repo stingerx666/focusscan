@@ -19,12 +19,12 @@ from models import (
     TelemetrySample,
     TransportType,
 )
-from obd.dtc import TransmissionDtcScanResult, is_transmission_dtc, read_transmission_dtcs
+from obd.dtc import read_transmission_dtcs
 from obd.elm327 import Elm327Client
 from obd.scheduler import PollingScheduler, SchedulerMetrics
 from storage.parquet_export import ParquetExportResult, export_session_to_parquet
 from storage.writer import StorageWriter
-from transport.base import BaseTransport
+from transport.base import BaseTransport, TransportNotConnectedError
 from transport.ble import BleTransport, discover_ble_adapters
 from transport.mock_elm327 import MockElm327Transport, MockScenarioConfig
 from transport.rfcomm import RfcommSerialTransport, RfcommSocketTransport
@@ -59,6 +59,7 @@ class AcquisitionWorker(QThread):
     dtc_snapshot_ready = Signal(str, list)  # trigger, list[DtcRecord]
     transmission_dtc_scan_completed = Signal(object)  # TransmissionDtcScanResult
     ble_devices_found = Signal(list)  # list[DiscoveredDevice]
+    ble_scan_failed = Signal(str)
     error_occurred = Signal(str)
 
     def __init__(
@@ -159,6 +160,17 @@ class AcquisitionWorker(QThread):
 
     def _on_scheduler_error(self, exc: Exception) -> None:
         self.error_occurred.emit(f"Error de sondeo OBD2: {exc}")
+        if isinstance(exc, TransportNotConnectedError) and self._loop is not None:
+            self._loop.create_task(self._handle_link_lost_coro())
+
+    async def _handle_link_lost_coro(self) -> None:
+        await self._stop_recording_coro()
+        if self._transport is not None:
+            with contextlib.suppress(Exception):
+                await self._transport.disconnect()
+            self._transport = None
+        self._client = None
+        self.connection_changed.emit(False, "Enlace perdido", "")
 
     def _build_transport(self, req: TransportRequest) -> BaseTransport:
         if req.transport_type == TransportType.MOCK:
@@ -319,13 +331,8 @@ class AcquisitionWorker(QThread):
             veh = self.config.vehicle
             ecus = (veh.tcm_tx, veh.pcm_tx)
             if self._scheduler is not None and self._scheduler.is_running:
-                records = await self._scheduler.scan_dtcs_now(trigger=DtcTrigger.MANUAL_SCAN)
-                trans_only = [r for r in records if is_transmission_dtc(r.code, r.ecu_address)]
-                scan_res = TransmissionDtcScanResult(
-                    all_records=records,
-                    transmission_records=trans_only,
-                    ecus_scanned=list(ecus),
-                    protocols_responded=sorted({f"{r.ecu_address}:{r.service}" for r in records}),
+                scan_res = await self._scheduler.scan_transmission_dtcs_now(
+                    trigger=DtcTrigger.MANUAL_SCAN
                 )
                 self.transmission_dtc_scan_completed.emit(scan_res)
                 return
@@ -342,6 +349,9 @@ class AcquisitionWorker(QThread):
             )
             self.dtc_snapshot_ready.emit(DtcTrigger.MANUAL_SCAN, scan_res.all_records)
             self.transmission_dtc_scan_completed.emit(scan_res)
+        except TransportNotConnectedError as exc:
+            self.error_occurred.emit(f"Conexión perdida leyendo DTCs: {exc}")
+            await self._handle_link_lost_coro()
         except Exception as exc:
             self.error_occurred.emit(f"Error leyendo DTCs de transmisión: {exc}")
 
@@ -363,7 +373,9 @@ class AcquisitionWorker(QThread):
             devices = await discover_ble_adapters(timeout=timeout)
             self.ble_devices_found.emit(devices)
         except Exception as exc:
-            self.error_occurred.emit(f"Error escaneando BLE (BlueZ): {exc}")
+            msg = f"Error escaneando BLE (BlueZ): {exc}"
+            self.ble_scan_failed.emit(msg)
+            self.error_occurred.emit(msg)
 
     def mock_jump_to_fault(self, phase: str = "loss_4") -> None:
         """Interactive helper for Mock mode: jump timeline directly to 3rd slip / 4th loss."""

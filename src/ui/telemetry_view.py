@@ -135,9 +135,12 @@ class TelemetryView(QWidget):
         self.config = config
         self.buffer = TelemetryRingBuffer(capacity=1200)
         self._fault_lines: list[pg.InfiniteLine] = []
-        self._dtc_keys_seen: set[tuple[str, str, str, str]] = set()
+        self._dtc_keys_seen: set[tuple[str, str, str, str, int | None]] = set()
         self._all_dtc_records: list[tuple[str, DtcRecord]] = []
         self._last_tft_c: float | None = None
+        self._base_tft_offset_c: float = float(config.tft_calibration.offset_c)
+        self._display_tft_offset_c: float = self._base_tft_offset_c
+        self._display_tft_unit: str = config.tft_calibration.output_unit.upper()
         self._event_count: int = 0
 
         root = QVBoxLayout(self)
@@ -331,20 +334,43 @@ class TelemetryView(QWidget):
             )
             self.plot_ratio.addItem(line)
 
+    def _tft_display_delta_c(self) -> float:
+        return self._display_tft_offset_c - self._base_tft_offset_c
+
+    def _redraw_temp_curves(self, arr: dict[str, np.ndarray] | None = None) -> None:
+        data = arr if arr is not None else self.buffer.arrays()
+        t = data["t"]
+        if not t.size:
+            return
+        tft_adj = data["tft"] + self._tft_display_delta_c()
+        ect = data["ect"]
+        if self._display_tft_unit == "F":
+            self.curve_tft.setData(t, tft_adj * 9.0 / 5.0 + 32.0)
+            self.curve_ect.setData(t, ect * 9.0 / 5.0 + 32.0)
+        else:
+            self.curve_tft.setData(t, tft_adj)
+            self.curve_ect.setData(t, ect)
+
     def _on_tft_cal_changed(self) -> None:
-        self.config.tft_calibration.output_unit = str(self.tft_unit_combo.currentData())
-        self.config.tft_calibration.offset_c = float(self.tft_offset_spin.value())
+        """Apply TFT unit/offset for UI display only (never mutates SQLite/worker config)."""
+        self._display_tft_unit = str(self.tft_unit_combo.currentData()).upper()
+        self._display_tft_offset_c = float(self.tft_offset_spin.value())
         if self._last_tft_c is not None:
             self._update_tft_kpi(self._last_tft_c)
-        unit_sym = "°F" if self.config.tft_calibration.output_unit == "F" else "°C"
+        unit_sym = "°F" if self._display_tft_unit == "F" else "°C"
         self.plot_temps.setLabel("left", f"Temp ({unit_sym})")
+        self._redraw_temp_curves()
 
     def _update_tft_kpi(self, tft_c: float) -> None:
-        val, unit = self.config.tft_calibration.format_display(tft_c)
+        adj_c = tft_c + self._tft_display_delta_c()
+        if self._display_tft_unit == "F":
+            val, unit = adj_c * 9.0 / 5.0 + 32.0, "°F"
+        else:
+            val, unit = adj_c, "°C"
         color = COLORS["green"]
-        if tft_c >= 105.0:
+        if adj_c >= 105.0:
             color = COLORS["red"]
-        elif tft_c >= 92.0:
+        elif adj_c >= 92.0:
             color = COLORS["amber"]
         self.kpi_tft.set_value(f"{val:.1f} {unit}", color)
 
@@ -403,6 +429,8 @@ class TelemetryView(QWidget):
         if latest.tft_c is not None:
             self._last_tft_c = latest.tft_c
             self._update_tft_kpi(latest.tft_c)
+        else:
+            self.kpi_tft.set_value("--", COLORS["amber"])
 
         tps_str = f"{latest.tps_pct:.0f}%" if latest.tps_pct is not None else "--"
         load_str = f"{latest.load_pct:.0f}%" if latest.load_pct is not None else "--"
@@ -415,13 +443,7 @@ class TelemetryView(QWidget):
         self.plot_rpm_vss.update_series(t, arr["rpm"], arr["vss"], arr["gear"])
         self.curve_ratio.setData(t, arr["ratio"])
         self.curve_tps.setData(t, arr["tps"])
-
-        if self.config.tft_calibration.output_unit.upper() == "F":
-            self.curve_tft.setData(t, arr["tft"] * 9.0 / 5.0 + 32.0)
-            self.curve_ect.setData(t, arr["ect"] * 9.0 / 5.0 + 32.0)
-        else:
-            self.curve_tft.setData(t, arr["tft"])
-            self.curve_ect.setData(t, arr["ect"])
+        self._redraw_temp_curves(arr)
 
         # Smooth live sliding X-window (last 60s) keeping RPM & linked plots framed cleanly
         if t.size:
@@ -448,10 +470,10 @@ class TelemetryView(QWidget):
         self.read_trans_dtcs_button.setEnabled(enabled)
 
     def add_dtc_records(self, trigger: str, records: list[DtcRecord]) -> None:
-        """Append newly captured DTCs into the live high-contrast diagnostic table."""
+        """Append newly captured DTCs (including status-byte escalations) into live table."""
         added = False
         for rec in records:
-            dedup_key = (trigger, rec.ecu_address, rec.service, rec.code)
+            dedup_key = (trigger, rec.ecu_address, rec.service, rec.code, rec.status_byte)
             if dedup_key in self._dtc_keys_seen:
                 continue
             self._dtc_keys_seen.add(dedup_key)
@@ -488,8 +510,15 @@ class TelemetryView(QWidget):
         self._refresh_summary_label()
 
     def show_scan_summary(self, result: TransmissionDtcScanResult) -> None:
-        """Display explicit scan feedback (including clean 0-DTC confirmation)."""
+        """Display explicit scan feedback (distinguishing clean 0-DTC from ECU non-response)."""
         ecus_txt = "/".join(result.ecus_scanned)
+        if not result.communication_ok:
+            self.events_summary_label.setText(
+                f"Sin respuesta de {ecus_txt} — verifica encendido ON / adaptador"
+            )
+            self.events_summary_label.setStyleSheet(f"color: {COLORS['amber']}; font-weight: 700;")
+            return
+
         trans_cnt = len(result.transmission_records)
         total_cnt = len(result.all_records)
         if trans_cnt == 0 and total_cnt == 0:
