@@ -37,4 +37,11 @@ uv run ruff check src tests
 uv run ruff format --check src tests
 ```
 
-Consulta [ROADMAP.md](ROADMAP.md) y [AGENTS.md](AGENTS.md) para la arquitectura detallada y las convenciones del proyecto.
+## Documentación (`doc/`)
+
+Toda la documentación detallada del proyecto vive en [`doc/`](doc/README.md):
+- [Guía de usuario y pruebas en ruta (Ubuntu / Steam Deck)](doc/GUIA_USUARIO.md)
+- [Arquitectura y almacenamiento SQLite WAL / Parquet](doc/ARQUITECTURA.md)
+- [Protocolo Ford HS-CAN, DTCs y diagnóstico 4F27E](doc/PROTOCOLO_FORD_4F27E.md)
+- [Desarrollo, simulador Mock y pruebas](doc/DESARROLLO_Y_PRUEBAS.md)
+- [Roadmap de hitos](doc/ROADMAP.md) y [convenciones del proyecto](AGENTS.md)

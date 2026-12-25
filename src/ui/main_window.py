@@ -286,6 +286,7 @@ class MainWindow(QMainWindow):
 
     def _on_export_finished(self, result: ParquetExportResult) -> None:
         if self._export_worker is not None:
+            self._export_worker.wait(2000)
             self._export_worker.deleteLater()
             self._export_worker = None
         self.controls.set_export_enabled(True)
@@ -297,6 +298,7 @@ class MainWindow(QMainWindow):
 
     def _on_export_failed(self, err: str) -> None:
         if self._export_worker is not None:
+            self._export_worker.wait(2000)
             self._export_worker.deleteLater()
             self._export_worker = None
         self.controls.set_export_enabled(True)

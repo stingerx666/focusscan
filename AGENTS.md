@@ -35,11 +35,12 @@ Aplicación de escritorio Linux offline y open source para:
 ```text
 .
 ├── AGENTS.md
-├── ROADMAP.md
+├── README.md
 ├── pyproject.toml
 ├── uv.lock
 ├── config/
 │   └── pids_focus_4f27e.toml          # PIDs OBD2 y DIDs Ford 4F27E configurables
+├── doc/                               # Documentación técnica, guía de usuario y doc/ROADMAP.md
 ├── src/
 │   ├── main.py                        # Punto de entrada CLI / GUI
 │   ├── config.py                      # Carga de TOML, rutas XDG y perfiles
@@ -134,8 +135,8 @@ uv run ruff format --check src tests
 
 ## 7. Flujo de seguimiento por hitos
 
-1. Consultar `ROADMAP.md` antes de iniciar cualquier tarea para confirmar el hito activo y los criterios de aceptación.
+1. Consultar `doc/ROADMAP.md` antes de iniciar cualquier tarea para confirmar el hito activo y los criterios de aceptación.
 2. Implementar los módulos del hito respetando la separación estricta entre `transport`, `obd`, `storage`, `analysis` y `ui`.
 3. Escribir pruebas unitarias y de integración que ejerciten los flujos clave con `MockElm327Transport`.
 4. Verificar `uv run pytest` y `uv run ruff check src tests` en verde.
-5. Marcar los checkboxes correspondientes en `ROADMAP.md` únicamente después de verificar que las pruebas pasan.
+5. Marcar los checkboxes correspondientes en `doc/ROADMAP.md` únicamente después de verificar que las pruebas pasan.
