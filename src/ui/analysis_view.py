@@ -2,26 +2,31 @@
 
 from __future__ import annotations
 
+import json
 import threading
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import QObject, Qt, Signal
+from PySide6.QtCore import QObject, Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QComboBox,
     QFileDialog,
     QFrame,
+    QGridLayout,
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
     QLabel,
     QPlainTextEdit,
     QPushButton,
+    QSlider,
     QSplitter,
     QTableWidget,
     QTableWidgetItem,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -34,6 +39,62 @@ from storage.parquet_export import load_session_from_parquet
 from storage.reader import SessionSummary, StorageReader
 from ui.plot_helpers import DualAxisRpmVssPlot
 from ui.theme import COLORS
+
+_PRNDL_5M5P_MAP: dict[int, str] = {
+    0x8C: "P (Park)",
+    0x78: "R (Reversa)",
+    0x64: "N (Neutral)",
+    0x58: "D (Drive)",
+    0x14: "M / 1 / L",
+}
+
+_HEX_CHANNEL_KEYS = {
+    "tr_mask",
+    "tcm_tr_aux",
+    "tcm_flags",
+    "tcm_aux_11c0",
+    "tcm_aux_090b",
+    "tcm_aux_0920",
+}
+
+_EXTRA_LABELS: dict[str, tuple[str, str]] = {
+    "tcs": ("Desliz. convertidor (TCS 2211B8)", "RPM"),
+    "tss_oss_ratio": ("Relación interna TSS/OSS", ""),
+    "conv_ratio": ("Relación convertidor (2211BA)", ""),
+    "tft_v": ("Voltaje sensor TFT (2211BD)", "V"),
+    "tcm_tr_aux": ("Selector PRNDL (2211B6)", ""),
+    "tr_mask": ("Máscara rango TR_D (2211B7)", ""),
+    "tcm_aux_11c0": ("Presión línea / EPC (2211C0)", ""),
+    "tcm_vpwr": ("Voltaje TCM VPWR (0142)", "V"),
+    "baro_kpa": ("Presión barométrica (0133)", "kPa"),
+    "tcm_flags": ("Banderas digitales (221100)", ""),
+    "tcm_aux_094a": ("Canal auxiliar TCM (22094A)", ""),
+    "tcm_aux_0920": ("Registro extendido (220920)", ""),
+    "tcm_aux_090b": ("Registro auxiliar (22090B)", ""),
+    "tcm_aux_11b0": ("Registro interno (2211B0)", ""),
+    "tcm_aux_11c1": ("Registro interno (2211C1)", ""),
+    "tcm_aux_163b": ("Registro interno (22163B)", ""),
+}
+
+
+def _parse_extra_json(raw: str | None) -> dict[str, float]:
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict):
+            return {str(k): float(v) for k, v in parsed.items() if isinstance(v, (int, float))}
+    except (ValueError, TypeError):
+        pass
+    return {}
+
+
+def _decode_prndl(extra: dict[str, float]) -> str:
+    raw = extra.get("tcm_tr_aux")
+    if raw is None:
+        return "--"
+    code = int(round(raw))
+    return _PRNDL_5M5P_MAP.get(code, f"0x{code:02X}")
 
 
 class _SessionListWorker(QObject):
@@ -219,12 +280,25 @@ class AnalysisView(QWidget):
 
         self._current_analysis: SessionAnalysisResult | None = None
         self._current_samples: list[TelemetrySample] = []
+        self._ordered_samples: list[TelemetrySample] = []
+        self._ordered_extras: list[dict[str, float]] = []
+        self._sample_times_s: np.ndarray = np.array([], dtype=np.float64)
         self._overlay_items: list[tuple[pg.PlotWidget, object]] = []
         self._row_focus_times: list[tuple[float, str]] = []
         self._load_request_seq: int = 0
         self._list_worker: _SessionListWorker | None = None
         self._load_worker: _SessionLoadWorker | None = None
         self._report_worker: _ReportExportWorker | None = None
+
+        # Interactive playback state
+        self._is_playing: bool = False
+        self._playback_time_s: float = 0.0
+        self._playback_index: int = 0
+        self._last_tick_mono: float = 0.0
+        self._syncing_cursor: bool = False
+        self._playback_timer = QTimer(self)
+        self._playback_timer.setInterval(33)
+        self._playback_timer.timeout.connect(self._on_playback_tick)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(8, 8, 8, 6)
@@ -270,6 +344,54 @@ class AnalysisView(QWidget):
         tb_layout.addWidget(self.export_report_button)
 
         root.addWidget(toolbar)
+
+        # 1b. Interactive playback control bar (Play/Pause, step, speed, timeline scrubber)
+        playback_bar = QFrame()
+        playback_bar.setObjectName("Card")
+        pb_layout = QHBoxLayout(playback_bar)
+        pb_layout.setContentsMargins(10, 6, 10, 6)
+        pb_layout.setSpacing(8)
+
+        self.play_button = QPushButton("▶ Reproducir")
+        self.play_button.setObjectName("CompactButton")
+        self.play_button.setMinimumWidth(120)
+        self.play_button.setEnabled(False)
+        self.play_button.clicked.connect(self.toggle_playback)
+        pb_layout.addWidget(self.play_button)
+
+        self.step_back_button = QPushButton("⏮ -1")
+        self.step_back_button.setObjectName("CompactButton")
+        self.step_back_button.setEnabled(False)
+        self.step_back_button.clicked.connect(lambda: self.step_sample(-1))
+        pb_layout.addWidget(self.step_back_button)
+
+        self.step_fwd_button = QPushButton("+1 ⏭")
+        self.step_fwd_button.setObjectName("CompactButton")
+        self.step_fwd_button.setEnabled(False)
+        self.step_fwd_button.clicked.connect(lambda: self.step_sample(1))
+        pb_layout.addWidget(self.step_fwd_button)
+
+        self.speed_combo = QComboBox()
+        for mult in (0.5, 1.0, 2.0, 4.0, 8.0):
+            self.speed_combo.addItem(f"{mult:g}×", mult)
+        self.speed_combo.setCurrentIndex(1)  # 1x default
+        self.speed_combo.setMinimumWidth(72)
+        self.speed_combo.setEnabled(False)
+        pb_layout.addWidget(self.speed_combo)
+
+        self.timeline_slider = QSlider(Qt.Orientation.Horizontal)
+        self.timeline_slider.setMinimum(0)
+        self.timeline_slider.setMaximum(0)
+        self.timeline_slider.setEnabled(False)
+        self.timeline_slider.valueChanged.connect(self._on_slider_changed)
+        pb_layout.addWidget(self.timeline_slider, stretch=1)
+
+        self.time_label = QLabel("00:00.0 / 00:00.0  (#0/0)")
+        self.time_label.setObjectName("StatusBadge")
+        self.time_label.setMinimumWidth(190)
+        pb_layout.addWidget(self.time_label)
+
+        root.addWidget(playback_bar)
 
         # 2. Diagnostic summary banner
         self.summary_banner = QLabel(
@@ -342,16 +464,85 @@ class AnalysisView(QWidget):
         )
         plots_layout.addWidget(self.plot_temps, stretch=2)
 
+        # 4th synchronized plot: TCM Turbine (TSS), Output Shaft (OSS), Converter Slip (TCS)
+        self.plot_tcm = pg.PlotWidget()
+        self.plot_tcm.showGrid(x=True, y=True, alpha=0.25)
+        self.plot_tcm.setClipToView(True)
+        self.plot_tcm.setLabel("left", "TCM (RPM)")
+        self.plot_tcm.setLabel("bottom", "Tiempo de sesión (s)")
+        self.plot_tcm.getAxis("left").setWidth(56)
+        self.plot_tcm.showAxis("right")
+        self.plot_tcm.getAxis("right").setStyle(showValues=False)
+        self.plot_tcm.getAxis("right").setWidth(52)
+        self.plot_tcm.addLegend(
+            offset=(8, 4),
+            colCount=3,
+            horSpacing=12,
+            brush=pg.mkBrush(11, 15, 20, 185),
+            pen=pg.mkPen(COLORS["border"], width=1),
+        )
+        self.plot_tcm.setXLink(self.plot_rpm_vss)
+        self.curve_tss = self.plot_tcm.plot(
+            pen=pg.mkPen(COLORS["cyan"], width=2.0), name="TSS (Turbina)", connect="finite"
+        )
+        self.curve_oss = self.plot_tcm.plot(
+            pen=pg.mkPen(COLORS["green"], width=2.0), name="OSS (Salida)", connect="finite"
+        )
+        self.curve_tcs = self.plot_tcm.plot(
+            pen=pg.mkPen(COLORS["red"], width=1.8), name="TCS (Desliz.)", connect="finite"
+        )
+        self.plot_tcm.setVisible(False)
+        plots_layout.addWidget(self.plot_tcm, stretch=3)
+
+        # Synchronized draggable playback cursor across all plots
+        self._cursor_lines: list[pg.InfiniteLine] = []
+        cursor_pen = pg.mkPen("#F8FAFC", width=1.8)
+        for plot in (self.plot_rpm_vss, self.plot_ratio, self.plot_temps, self.plot_tcm):
+            line = pg.InfiniteLine(pos=0.0, angle=90, movable=True, pen=cursor_pen)
+            line.setZValue(50)
+            line.setVisible(False)
+            line.sigPositionChanged.connect(self._on_cursor_dragged)
+            plot.addItem(line)
+            self._cursor_lines.append(line)
+
         splitter.addWidget(plots_widget)
 
-        # Right side: Clickable Anomalies / Events / DTCs list + diagnostic notes
+        # Right side: Live cursor telemetry inspector + tabs (Findings/DTCs & Hidden TCM Channels)
         side_widget = QWidget()
         side_layout = QVBoxLayout(side_widget)
         side_layout.setContentsMargins(0, 0, 0, 0)
         side_layout.setSpacing(6)
 
-        findings_group = QGroupBox("Hallazgos y DTCs (clic ±15 s)")
-        fg_layout = QVBoxLayout(findings_group)
+        inspector_group = QGroupBox("Inspector en Cursor (Reproducción)")
+        insp_grid = QGridLayout(inspector_group)
+        insp_grid.setContentsMargins(8, 6, 8, 6)
+        insp_grid.setSpacing(5)
+
+        self._insp_labels: dict[str, QLabel] = {}
+        card_specs = [
+            ("prndl_gear", "PRNDL / Marcha", 0, 0),
+            ("rpm_vss", "RPM / VSS", 0, 1),
+            ("tps_load", "TPS / Carga", 1, 0),
+            ("tss_oss", "TSS / OSS", 1, 1),
+            ("tcs_ratio", "TCS / TSS÷OSS", 2, 0),
+            ("temps", "TFT (TFTV) / ECT", 2, 1),
+            ("epc_vpwr", "EPC (11C0) / VPWR", 3, 0),
+            ("rpm_vss_rat", "RPM/VSS · Conv.", 3, 1),
+        ]
+        for key, title, row_idx, col_idx in card_specs:
+            lbl = QLabel(f"{title}: --")
+            lbl.setObjectName("StatusBadge")
+            lbl.setWordWrap(True)
+            insp_grid.addWidget(lbl, row_idx, col_idx)
+            self._insp_labels[key] = lbl
+        side_layout.addWidget(inspector_group)
+
+        self.right_tabs = QTabWidget()
+
+        # Right Tab 1: Clickable Anomalies / Events / DTCs list + diagnostic notes
+        findings_tab = QWidget()
+        fg_layout = QVBoxLayout(findings_tab)
+        fg_layout.setContentsMargins(4, 6, 4, 4)
         fg_layout.setSpacing(6)
 
         self.findings_table = QTableWidget(0, 4)
@@ -370,11 +561,35 @@ class AnalysisView(QWidget):
 
         self.detail_box = QPlainTextEdit()
         self.detail_box.setReadOnly(True)
-        self.detail_box.setMaximumHeight(165)
+        self.detail_box.setMaximumHeight(135)
         self.detail_box.setPlaceholderText("Conclusiones diagnósticas y detalle del evento...")
         fg_layout.addWidget(self.detail_box, stretch=1)
+        self.right_tabs.addTab(findings_tab, "Hallazgos y DTCs (±15 s)")
 
-        side_layout.addWidget(findings_group, stretch=1)
+        # Right Tab 2: All extra_json / hidden TCM channels at cursor + session hidden metadata
+        hidden_tab = QWidget()
+        ht_layout = QVBoxLayout(hidden_tab)
+        ht_layout.setContentsMargins(4, 6, 4, 4)
+        ht_layout.setSpacing(6)
+
+        self.hidden_table = QTableWidget(0, 2)
+        self.hidden_table.setHorizontalHeaderLabels(["Canal TCM / Oculto", "Valor en cursor"])
+        self.hidden_table.setAlternatingRowColors(True)
+        self.hidden_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.hidden_table.verticalHeader().setVisible(False)
+        hhdr = self.hidden_table.horizontalHeader()
+        hhdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        hhdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        ht_layout.addWidget(self.hidden_table, stretch=3)
+
+        self.meta_box = QPlainTextEdit()
+        self.meta_box.setReadOnly(True)
+        self.meta_box.setMaximumHeight(120)
+        self.meta_box.setPlaceholderText("Metadatos ocultos del TCM (0904, 1A80, contadores)...")
+        ht_layout.addWidget(self.meta_box, stretch=1)
+        self.right_tabs.addTab(hidden_tab, "Canales Ocultos TCM")
+
+        side_layout.addWidget(self.right_tabs, stretch=1)
         splitter.addWidget(side_widget)
         splitter.setStretchFactor(0, 66)
         splitter.setStretchFactor(1, 34)
@@ -523,9 +738,27 @@ class AnalysisView(QWidget):
         self._overlay_items.clear()
 
     def _clear_all_plots(self) -> None:
+        self.pause_playback()
+        self._ordered_samples = []
+        self._ordered_extras = []
+        self._sample_times_s = np.array([], dtype=np.float64)
         self.plot_rpm_vss.clear_curves()
-        for curve in (self.curve_ratio, self.curve_tps, self.curve_tft, self.curve_ect):
+        for curve in (
+            self.curve_ratio,
+            self.curve_tps,
+            self.curve_tft,
+            self.curve_ect,
+            self.curve_tss,
+            self.curve_oss,
+            self.curve_tcs,
+        ):
             curve.setData([], [])
+        self.plot_tcm.setVisible(False)
+        for line in self._cursor_lines:
+            line.setVisible(False)
+        self._set_playback_enabled(False)
+        self.hidden_table.setRowCount(0)
+        self.meta_box.clear()
 
     def _add_overlay(self, plot: pg.PlotWidget, item: object) -> None:
         plot.addItem(item)
@@ -541,6 +774,7 @@ class AnalysisView(QWidget):
             return
         self._cleanup_load_worker()
 
+        self.pause_playback()
         self._current_analysis = analysis
         self._current_samples = samples
         self._clear_overlays()
@@ -559,6 +793,11 @@ class AnalysisView(QWidget):
 
         t0 = ordered[0].ts_mono_ms
         t = np.array([(s.ts_mono_ms - t0) / 1000.0 for s in ordered], dtype=np.float64)
+        extras = [_parse_extra_json(s.extra_json) for s in ordered]
+        self._ordered_samples = ordered
+        self._ordered_extras = extras
+        self._sample_times_s = t
+
         rpm = np.array([s.rpm if s.rpm is not None else np.nan for s in ordered], dtype=np.float64)
         vss = np.array(
             [s.vss_kmh if s.vss_kmh is not None else np.nan for s in ordered], dtype=np.float64
@@ -579,6 +818,16 @@ class AnalysisView(QWidget):
         )
         ect = np.array(
             [s.ect_c if s.ect_c is not None else np.nan for s in ordered], dtype=np.float64
+        )
+        tss = np.array(
+            [s.tss_rpm if s.tss_rpm is not None else np.nan for s in ordered], dtype=np.float64
+        )
+        oss = np.array(
+            [s.oss_rpm if s.oss_rpm is not None else np.nan for s in ordered], dtype=np.float64
+        )
+        tcs = np.array([ex.get("tcs", np.nan) for ex in extras], dtype=np.float64)
+        has_tcm_plot = bool(
+            np.any(np.isfinite(tss)) or np.any(np.isfinite(oss)) or np.any(np.isfinite(tcs))
         )
 
         # Draw shaded expected RPM/VSS bands per 4F27E gear (1st-4th)
@@ -604,6 +853,19 @@ class AnalysisView(QWidget):
         self.curve_tps.setData(t, tps)
         self.curve_tft.setData(t, tft)
         self.curve_ect.setData(t, ect)
+        self.plot_tcm.setVisible(has_tcm_plot)
+        if has_tcm_plot:
+            self.curve_tss.setData(t, tss)
+            self.curve_oss.setData(t, oss)
+            self.curve_tcs.setData(t, tcs)
+        else:
+            self.curve_tss.setData([], [])
+            self.curve_oss.setData([], [])
+            self.curve_tcs.setData([], [])
+
+        overlay_plots = [self.plot_rpm_vss, self.plot_ratio, self.plot_temps]
+        if has_tcm_plot:
+            overlay_plots.append(self.plot_tcm)
 
         # Overlay detected anomalies (vertical shaded regions) + populate clickable table
         for anom in analysis.anomalies:
@@ -613,7 +875,7 @@ class AnalysisView(QWidget):
                 else pg.mkBrush(245, 158, 11, 55)
             )
             span_end = max(anom.end_rel_s, anom.start_rel_s + 0.5)
-            for plot in (self.plot_rpm_vss, self.plot_ratio, self.plot_temps):
+            for plot in overlay_plots:
                 v_reg = pg.LinearRegionItem(
                     values=(anom.start_rel_s, span_end),
                     orientation="vertical",
@@ -645,7 +907,7 @@ class AnalysisView(QWidget):
                 continue
             ev_s = max(0.0, (ev.ts_mono_ms - t0) / 1000.0)
             pen = pg.mkPen(COLORS["red"], width=2, style=Qt.PenStyle.DashLine)
-            for plot in (self.plot_rpm_vss, self.plot_ratio, self.plot_temps):
+            for plot in overlay_plots:
                 self._add_overlay(plot, pg.InfiniteLine(pos=ev_s, angle=90, pen=pen))
             self._append_finding_row(
                 kind="EVENTO",
@@ -686,6 +948,17 @@ class AnalysisView(QWidget):
         )
         self.detail_box.setPlainText("\n".join(f"• {n}" for n in analysis.diagnostic_notes))
 
+        self._populate_session_meta_box(analysis)
+        self._set_playback_enabled(True)
+        self.timeline_slider.blockSignals(True)
+        self.timeline_slider.setMinimum(0)
+        self.timeline_slider.setMaximum(max(0, len(ordered) - 1))
+        self.timeline_slider.setValue(0)
+        self.timeline_slider.blockSignals(False)
+        for line in self._cursor_lines:
+            line.setVisible(True)
+        self.seek_to_index(0)
+
         self.reset_zoom_button.setEnabled(True)
         self.export_report_button.setEnabled(True)
         self.reset_zoom()
@@ -693,6 +966,213 @@ class AnalysisView(QWidget):
             f"Análisis completado: {len(analysis.anomalies)} anomalía(s) detectada(s)."
         )
         self.analysis_ready.emit(analysis)
+
+    def _set_playback_enabled(self, enabled: bool) -> None:
+        self.play_button.setEnabled(enabled)
+        self.step_back_button.setEnabled(enabled)
+        self.step_fwd_button.setEnabled(enabled)
+        self.speed_combo.setEnabled(enabled)
+        self.timeline_slider.setEnabled(enabled)
+        if not enabled:
+            self.play_button.setText("▶ Reproducir")
+            self.time_label.setText("00:00.0 / 00:00.0  (#0/0)")
+            for lbl in self._insp_labels.values():
+                title = lbl.text().split(":", 1)[0]
+                lbl.setText(f"{title}: --")
+
+    def toggle_playback(self) -> None:
+        """Start or pause synchronized telemetry playback."""
+        if not self._ordered_samples:
+            return
+        if self._is_playing:
+            self.pause_playback()
+            return
+        if self._playback_index >= len(self._ordered_samples) - 1:
+            self.seek_to_index(0)
+        self._is_playing = True
+        self._last_tick_mono = time.monotonic()
+        self.play_button.setText("⏸ Pausar")
+        self._playback_timer.start()
+
+    def pause_playback(self) -> None:
+        self._is_playing = False
+        self._playback_timer.stop()
+        self.play_button.setText("▶ Reproducir")
+
+    def step_sample(self, delta: int) -> None:
+        """Advance or rewind playback cursor by `delta` samples."""
+        if not self._ordered_samples:
+            return
+        self.pause_playback()
+        target = max(0, min(len(self._ordered_samples) - 1, self._playback_index + delta))
+        self.seek_to_index(target)
+
+    def _on_playback_tick(self) -> None:
+        if not self._is_playing or len(self._sample_times_s) == 0:
+            self.pause_playback()
+            return
+        now = time.monotonic()
+        dt = max(0.0, min(0.25, now - self._last_tick_mono))
+        self._last_tick_mono = now
+        speed = float(self.speed_combo.currentData() or 1.0)
+        self._playback_time_s += dt * speed
+
+        max_t = float(self._sample_times_s[-1])
+        if self._playback_time_s >= max_t:
+            self._playback_time_s = max_t
+            self.seek_to_index(len(self._ordered_samples) - 1)
+            self.pause_playback()
+            return
+
+        idx = int(np.searchsorted(self._sample_times_s, self._playback_time_s, side="right")) - 1
+        idx = max(0, min(len(self._ordered_samples) - 1, idx))
+        if idx != self._playback_index:
+            self.seek_to_index(idx, preserve_time=True)
+        else:
+            self._move_cursor_lines(self._playback_time_s)
+            self._update_time_label(self._playback_time_s, idx)
+
+    def _on_slider_changed(self, value: int) -> None:
+        if self._syncing_cursor or not self._ordered_samples:
+            return
+        self.seek_to_index(value)
+
+    def _on_cursor_dragged(self, line: pg.InfiniteLine) -> None:
+        if self._syncing_cursor or len(self._sample_times_s) == 0:
+            return
+        self.pause_playback()
+        self.seek_to_time(float(line.value()))
+
+    def _move_cursor_lines(self, time_s: float) -> None:
+        self._syncing_cursor = True
+        try:
+            for line in self._cursor_lines:
+                line.setValue(time_s)
+        finally:
+            self._syncing_cursor = False
+
+    def _update_time_label(self, time_s: float, idx: int) -> None:
+        total_s = float(self._sample_times_s[-1]) if len(self._sample_times_s) else 0.0
+        cur_m, cur_rem = divmod(max(0.0, time_s), 60.0)
+        tot_m, tot_rem = divmod(max(0.0, total_s), 60.0)
+        n = len(self._ordered_samples)
+        self.time_label.setText(
+            f"{int(cur_m):02d}:{cur_rem:04.1f} / {int(tot_m):02d}:{tot_rem:04.1f}  (#{idx + 1}/{n})"
+        )
+
+    def seek_to_time(self, time_s: float) -> None:
+        """Snap playback cursor and live inspector to the sample nearest `time_s`."""
+        if len(self._sample_times_s) == 0:
+            return
+        clamped = max(0.0, min(float(self._sample_times_s[-1]), time_s))
+        idx = int(np.argmin(np.abs(self._sample_times_s - clamped)))
+        self.seek_to_index(idx)
+
+    def seek_to_index(self, idx: int, preserve_time: bool = False) -> None:
+        """Move playback cursor, slider, and live inspector to sample index `idx`."""
+        if not self._ordered_samples:
+            return
+        idx = max(0, min(len(self._ordered_samples) - 1, idx))
+        self._playback_index = idx
+        sample_t = float(self._sample_times_s[idx])
+        if not preserve_time:
+            self._playback_time_s = sample_t
+
+        self._syncing_cursor = True
+        try:
+            self.timeline_slider.setValue(idx)
+            for line in self._cursor_lines:
+                line.setValue(self._playback_time_s)
+        finally:
+            self._syncing_cursor = False
+
+        self._update_time_label(self._playback_time_s, idx)
+        self._update_inspector_at(idx)
+
+    def _update_inspector_at(self, idx: int) -> None:
+        s = self._ordered_samples[idx]
+        ex = self._ordered_extras[idx]
+
+        prndl = _decode_prndl(ex)
+        gear_txt = f"{s.gear_cmd}.ª" if s.gear_cmd is not None and s.gear_cmd > 0 else "--"
+        self._insp_labels["prndl_gear"].setText(f"PRNDL: {prndl}  |  G: {gear_txt}")
+
+        rpm_txt = f"{s.rpm:.0f}" if s.rpm is not None else "--"
+        vss_txt = f"{s.vss_kmh:.1f}" if s.vss_kmh is not None else "--"
+        self._insp_labels["rpm_vss"].setText(f"RPM: {rpm_txt}  |  VSS: {vss_txt} km/h")
+
+        tps_txt = f"{s.tps_pct:.1f}%" if s.tps_pct is not None else "--"
+        ld_txt = f"{s.load_pct:.1f}%" if s.load_pct is not None else "--"
+        self._insp_labels["tps_load"].setText(f"TPS: {tps_txt}  |  Carga: {ld_txt}")
+
+        tss_txt = f"{s.tss_rpm:.0f}" if s.tss_rpm is not None else "--"
+        oss_txt = f"{s.oss_rpm:.0f}" if s.oss_rpm is not None else "--"
+        self._insp_labels["tss_oss"].setText(f"TSS: {tss_txt}  |  OSS: {oss_txt} RPM")
+
+        tcs_val = ex.get("tcs")
+        tcs_txt = f"{tcs_val:.1f} RPM" if tcs_val is not None else "--"
+        int_rat = ex.get("tss_oss_ratio")
+        int_txt = f"{int_rat:.3f}" if int_rat is not None else "--"
+        self._insp_labels["tcs_ratio"].setText(f"TCS: {tcs_txt}  |  TSS/OSS: {int_txt}")
+
+        tft_txt = f"{s.tft_c:.1f}°C" if s.tft_c is not None else "--"
+        tftv_val = ex.get("tft_v")
+        tftv_txt = f" ({tftv_val:.2f}V)" if tftv_val is not None else ""
+        ect_txt = f"{s.ect_c:.0f}°C" if s.ect_c is not None else "--"
+        self._insp_labels["temps"].setText(f"TFT: {tft_txt}{tftv_txt}  |  ECT: {ect_txt}")
+
+        epc_val = ex.get("tcm_aux_11c0")
+        if epc_val is not None:
+            epc_int = int(round(epc_val))
+            epc_txt = f"{epc_int} (0x{epc_int:02X})"
+        elif s.epc_kpa is not None:
+            epc_txt = f"{s.epc_kpa:.0f} kPa"
+        else:
+            epc_txt = "--"
+        vpwr_val = ex.get("tcm_vpwr")
+        vpwr_txt = f"{vpwr_val:.2f}V" if vpwr_val is not None else "--"
+        self._insp_labels["epc_vpwr"].setText(f"EPC: {epc_txt}  |  VPWR: {vpwr_txt}")
+
+        rv_txt = f"{s.rpm_vss_ratio:.1f}" if s.rpm_vss_ratio is not None else "--"
+        cr_val = ex.get("conv_ratio")
+        cr_txt = f"{cr_val:.3f}" if cr_val is not None else "--"
+        self._insp_labels["rpm_vss_rat"].setText(f"RPM/VSS: {rv_txt}  |  Conv: {cr_txt}")
+
+        # Populate hidden / extra_json channels table for current sample
+        ordered_keys = [k for k in _EXTRA_LABELS if k in ex] + sorted(
+            k for k in ex if k not in _EXTRA_LABELS
+        )
+        self.hidden_table.setRowCount(len(ordered_keys))
+        for row_i, key in enumerate(ordered_keys):
+            val = ex[key]
+            label, unit = _EXTRA_LABELS.get(key, (key, ""))
+            if key == "tcm_tr_aux":
+                code = int(round(val))
+                val_txt = f"{_decode_prndl(ex)} ({code} / 0x{code:02X})"
+            elif key in _HEX_CHANNEL_KEYS:
+                code = int(round(val))
+                val_txt = f"{code} (0x{code:X})"
+            else:
+                val_txt = f"{val:.3f} {unit}".strip() if unit else f"{val:.4f}"
+            self.hidden_table.setItem(row_i, 0, QTableWidgetItem(label))
+            self.hidden_table.setItem(row_i, 1, QTableWidgetItem(val_txt))
+
+    def _populate_session_meta_box(self, analysis: SessionAnalysisResult) -> None:
+        lines: list[str] = [
+            f"Adaptador: {analysis.meta.adapter_info or 'N/D'}",
+            f"Perfil: {analysis.meta.polling_profile} · Transporte: {analysis.meta.transport_type}",
+        ]
+        if analysis.meta.notes:
+            try:
+                meta_obj = json.loads(analysis.meta.notes)
+                if isinstance(meta_obj, dict):
+                    for k, v in meta_obj.items():
+                        lines.append(f"{k}: {v}")
+                else:
+                    lines.append(analysis.meta.notes)
+            except ValueError:
+                lines.append(analysis.meta.notes)
+        self.meta_box.setPlainText("\n".join(lines))
 
     def _append_finding_row(
         self,
@@ -716,7 +1196,9 @@ class AnalysisView(QWidget):
     def _on_finding_clicked(self, row: int, _col: int) -> None:
         if 0 <= row < len(self._row_focus_times):
             time_s, full_detail = self._row_focus_times[row]
+            self.pause_playback()
             self.center_plots_on(time_s, half_window_s=15.0)
+            self.seek_to_time(time_s)
             self.detail_box.setPlainText(full_detail)
 
     def center_plots_on(self, time_s: float, half_window_s: float = 15.0) -> None:
@@ -778,6 +1260,7 @@ class AnalysisView(QWidget):
         self.status_message.emit(err)
 
     def shutdown(self) -> None:
+        self.pause_playback()
         for attr in ("_list_worker", "_load_worker", "_report_worker"):
             w = getattr(self, attr)
             if w is not None:

@@ -157,4 +157,135 @@ async def test_analysis_view_sqlite_and_parquet_in_steamdeck_1280x800(
     assert {a.anomaly_type for a in pq_analysis.anomalies} == found_types
     assert len(pq_analysis.dtcs) == len(sql_analysis.dtcs)
 
+    # 5. Exercise interactive playback controls (step, slider, play/pause)
+    av = window.analysis_view
+    assert av.play_button.isEnabled()
+    assert av.timeline_slider.maximum() == pq_analysis.sample_count - 1
+    av.seek_to_index(0)
+    av.step_sample(3)
+    assert av.timeline_slider.value() == 3
+    av.step_sample(-1)
+    assert av.timeline_slider.value() == 2
+    av.toggle_playback()
+    assert av._is_playing is True
+    av.pause_playback()
+    assert av._is_playing is False
+
+    window.close()
+
+
+async def test_analysis_view_playback_and_hidden_tcm_inspector(
+    qtbot,
+    tmp_path: Path,
+) -> None:
+    """Verify 4th TCM plot, PRNDL decoding, EPC/VPWR inspector, and hidden channels table."""
+    import json
+
+    from models import SessionMeta, TelemetrySample, now_timestamps
+
+    cfg = load_pid_config()
+    db_path = tmp_path / "sessions" / "focusscan.sqlite"
+    export_dir = tmp_path / "exports"
+    mono0, utc0 = now_timestamps()
+
+    meta = SessionMeta(
+        session_id="tcm_5m5p_play",
+        started_at_utc_ms=utc0,
+        started_at_mono_ms=mono0,
+        ended_at_utc_ms=utc0 + 3000,
+        adapter_info="ELM327 v2.3 · 12.3V · PCM:7DF · 5M5P-14C337-EA",
+        transport_type="rfcomm_socket",
+        ecu_trans_address="7E1",
+        polling_profile="road_5m5p_complete",
+        notes=json.dumps({"cal_id": "5M5P-14C337-EA", "warmups_since_clear": 178}),
+    )
+    samples = [
+        TelemetrySample(
+            session_id=meta.session_id,
+            ts_mono_ms=mono0,
+            ts_utc_ms=utc0,
+            rpm=755.0,
+            vss_kmh=0.0,
+            tps_pct=14.9,
+            load_pct=22.7,
+            gear_cmd=3,
+            tft_c=46.6,
+            ect_c=83.0,
+            tss_rpm=705.0,
+            oss_rpm=0.0,
+            extra_json=json.dumps(
+                {
+                    "tcs": 50.0,
+                    "tft_v": 1.93,
+                    "conv_ratio": 0.933,
+                    "tcm_tr_aux": 140.0,  # 0x8C = Park
+                    "tr_mask": 16384.0,
+                    "tcm_aux_11c0": 118.0,  # 0x76
+                    "tcm_vpwr": 13.4,
+                }
+            ),
+        ),
+        TelemetrySample(
+            session_id=meta.session_id,
+            ts_mono_ms=mono0 + 1500,
+            ts_utc_ms=utc0 + 1500,
+            rpm=740.0,
+            vss_kmh=0.0,
+            tps_pct=15.7,
+            load_pct=31.0,
+            gear_cmd=3,
+            tft_c=46.8,
+            ect_c=83.0,
+            tss_rpm=0.0,
+            oss_rpm=0.0,
+            extra_json=json.dumps(
+                {
+                    "tcs": 740.0,
+                    "tft_v": 1.92,
+                    "conv_ratio": 0.0,
+                    "tcm_tr_aux": 120.0,  # 0x78 = Reverse
+                    "tr_mask": 43401.0,
+                    "tcm_aux_11c0": 177.0,  # 0xB1 (+50% EPC in Reverse)
+                    "tcm_vpwr": 13.45,
+                }
+            ),
+        ),
+    ]
+    with StorageWriter(db_path, batch_size=10, flush_interval_s=0.05) as writer:
+        writer.start_session(meta)
+        for sample in samples:
+            writer.enqueue_sample(sample)
+        writer.end_session(meta.session_id, ended_at_utc_ms=utc0 + 3000)
+        assert writer.flush(timeout=5.0)
+
+    window = MainWindow(
+        config=cfg,
+        default_mock=True,
+        steamdeck_mode=True,
+        db_path=db_path,
+        exports_dir=export_dir,
+        enable_gamepad=False,
+    )
+    qtbot.addWidget(window)
+    window.show()
+    qtbot.waitExposed(window)
+
+    av = window.analysis_view
+    window.tabs.setCurrentWidget(av)
+    av.refresh_sessions()
+    with qtbot.waitSignal(av.analysis_ready, timeout=5000):
+        qtbot.mouseClick(av.load_sqlite_button, Qt.MouseButton.LeftButton)
+
+    assert av.plot_tcm.isVisible()
+    assert "P (Park)" in av._insp_labels["prndl_gear"].text()
+    assert "118 (0x76)" in av._insp_labels["epc_vpwr"].text()
+    assert av.hidden_table.rowCount() >= 7
+    assert "5M5P-14C337-EA" in av.meta_box.toPlainText()
+
+    # Step to sample 1 (Reverse) and verify inspector updates live
+    av.step_sample(1)
+    assert "R (Reversa)" in av._insp_labels["prndl_gear"].text()
+    assert "177 (0xB1)" in av._insp_labels["epc_vpwr"].text()
+    assert "740.0 RPM" in av._insp_labels["tcs_ratio"].text()
+
     window.close()
