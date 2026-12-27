@@ -36,6 +36,7 @@ uv run ruff format --check src tests
 - `trans_ecu`: `"7E1"` (TCM dedicado) o `"7E0"` (control de transmisión integrado en PCM).
 - `tft_mode`: `"primary"` (`221674` activo) o `"fallback_only"` (`221674` responde `7F 22 31` y `221E1C` responde normalmente).
 - `dtc_protocol`: `"uds"` (`19 02 FF`), `"uds_8f_only"` (`19 02 FF` responde NRC `12`, cae a `19 02 8F`) o `"kwp_1800_only"` (rechaza UDS `19` con NRC `11`, cae a Ford KWP `18 00 FF 00`).
+- `pcm_functional_only`: `True` reproduce el comportamiento real del Ford Focus Mk2.5 (2010) donde el PCM físico `7E0` rechaza Modo `01`/`03`/`07` con `7F xx 11` y responde únicamente por direccionamiento funcional `7DF`. El simulador también acepta sufijos de 1 trama esperada (`010C1`, `2211B31`).
 - `manual_clock`: `True` en pruebas automatizadas deterministas (`set_time()` / `advance_time()`).
 
 ---

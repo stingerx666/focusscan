@@ -26,8 +26,12 @@ uv sync --all-extras
 ## 2. Cómo ejecutar la aplicación
 
 ```bash
-# Modo normal con adaptador Bluetooth real (Ubuntu escritorio)
+# Modo normal con adaptador Bluetooth real (recuerda el último transporte, MAC y perfil)
 uv run focusscan
+
+# Conectar automáticamente por Bluetooth Clásico RFCOMM (MAC) o BLE
+uv run focusscan --rfcomm 13:E0:2F:8D:47:B8
+uv run focusscan --ble D2:E0:2F:8D:47:B8
 
 # Modo optimizado táctil para Steam Deck (1280x800)
 uv run focusscan --steamdeck
@@ -45,15 +49,17 @@ uv run focusscan --config ~/.config/focusscan/pids_focus_4f27e.toml
 
 FocusScan soporta tres modos de transporte físicos y el simulador integrado:
 
-### Opción A — Bluetooth BLE (`vLinker FD+`, `vLinker MC+`, `ELM327 BLE`)
+### Opción A — Bluetooth BLE (`vLinker FD+`, `vLinker MC+`, `IOS-Vlink`, `ELM327 BLE`)
 1. Activa Bluetooth en Ubuntu o SteamOS (no hace falta emparejar por serial).
-2. En FocusScan selecciona **Bluetooth BLE (BlueZ)** y pulsa **Escanear BLE**.
+2. En FocusScan selecciona **Bluetooth BLE (BlueZ)** y pulsa **Escanear BLE** (o inicia con `--ble <DIR>`).
 3. Elige tu adaptador en la lista y pulsa **Conectar**.
 
-### Opción B — Bluetooth Clásico SPP/RFCOMM directo por MAC (sin `rfcomm bind`)
-1. Empareja el adaptador ELM327 v1.5 / STN una sola vez desde la configuración Bluetooth de Ubuntu/SteamOS (o con `bluetoothctl pair <MAC>` y `bluetoothctl trust <MAC>`).
-2. Selecciona **RFCOMM Clásico (MAC)**, escribe la dirección MAC (ej. `00:1D:A5:68:98:8A`) y pulsa **Conectar**.
-   - FocusScan abre un socket `AF_BLUETOOTH` (`BTPROTO_RFCOMM`, canal 1) directamente en espacio de usuario.
+### Opción B — Bluetooth Clásico SPP/RFCOMM directo por MAC (`Android-Vlink`, sin `rfcomm bind`)
+1. Empareja el adaptador ELM327 / Vgate una sola vez desde la configuración Bluetooth de Ubuntu/SteamOS (o con `bluetoothctl pair <MAC>` y `bluetoothctl trust <MAC>`).
+2. Selecciona **RFCOMM Clásico (MAC)**, escribe la dirección MAC (ej. `13:E0:2F:8D:47:B8`) y pulsa **Conectar** (o usa `uv run focusscan --rfcomm <MAC>`).
+   - FocusScan abre un socket `AF_BLUETOOTH` (`BTPROTO_RFCOMM`, canal 1) directamente en espacio de usuario y guarda automáticamente tu última MAC, transporte y perfil en `~/.config/focusscan/ui_state.json`.
+
+> **Nota sobre Ubuntu / BlueZ ("Desconectado" en ajustes del sistema):** es completamente normal que un adaptador Bluetooth Clásico SPP como `Android-Vlink` aparezca como *Desconectado* en el panel Bluetooth de Ubuntu después de emparejarlo. BlueZ no mantiene puertos seriales SPP abiertos en segundo plano; el estado pasará a **Conectado** en cuanto pulses **Conectar** dentro de FocusScan. Los adaptadores dual-mode Vgate también exponen una interfaz BLE (`IOS-Vlink`) utilizable con la Opción A.
 
 ### Opción C — Dispositivo serial Linux (`/dev/rfcomm0`)
 Si ya tienes enlazado `/dev/rfcomm0` en el sistema, selecciona **Serial /dev/rfcomm\***, pulsa **Refrescar** y luego **Conectar**.
@@ -67,8 +73,8 @@ Si ya tienes enlazado `/dev/rfcomm0` en el sistema, selecciona **Serial /dev/rfc
 1. **Con el motor encendido (estacionado):**
    - Conecta el adaptador y pulsa **Leer DTCs 4F27E** en el panel derecho para registrar si ya existe algún código pendiente/almacenado antes de salir.
 2. **Al iniciar la prueba de manejo:**
-   - Selecciona el perfil **`Diagnóstico 3.ª/4.ª (Máx. Hz)`** para obtener la máxima frecuencia de muestreo.
-   - Pulsa **Grabar**. FocusScan inicializará `ATSP6`, autodetectará si la transmisión responde en **TCM (`7E1`)** o **PCM (`7E0`)**, seleccionará `221674` o fallback `221E1C` para TFT y leerá DTCs iniciales.
+   - Selecciona **`Carretera 4F27E Total (TSS/OSS/TCS/Ocultos)`** para grabar además velocidad de turbina (`TSS`), salida (`OSS`), deslizamiento del convertidor (`TCS`), voltaje `TFTV`, selector real `PRNDL`, `VPWR` del TCM y presión `EPC`; o elige **`Diagnóstico 3.ª/4.ª (Máx. Hz)`** si prefieres la máxima frecuencia posible solo en las señales principales.
+   - Pulsa **Grabar**. FocusScan inicializará `ATSP6`, autodetectará si el PCM responde en `7E0` o `7DF` y si la transmisión reside en **TCM (`7E1`)** o **PCM (`7E0`)**, seleccionará `221674` o fallback `221E1C` para TFT, capturará los metadatos ocultos del TCM y leerá DTCs iniciales.
 3. **En el instante exacto de un golpe, patinamiento en 3.ª o pérdida de 4.ª:**
    - Toca el botón rojo gigante **MARCAR FALLA + SNAPSHOT DTC**, presiona la tecla **`Espacio`** o pulsa un botón frontal/gatillo del **gamepad / Steam Deck** (`A`, `X`, `LB`, `RB`).
    - La app inserta un marcador vertical rojo en las 3 gráficas, pausa brevemente el sondeo, lee Modo `03`, `07`, `0A`, UDS `19 02 FF`/`8F` y Ford KWP `18 00 FF 00` en `7E1` y `7E0`, guarda todo de inmediato en SQLite WAL y reanuda la telemetría.

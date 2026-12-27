@@ -114,6 +114,7 @@ focusscan/
 - **Base de datos de sesiones:** `$XDG_DATA_HOME/focusscan/sessions/focusscan.sqlite` (por defecto `~/.local/share/focusscan/sessions/focusscan.sqlite`).
 - **Exportaciones Parquet y reportes:** `$XDG_DATA_HOME/focusscan/exports/`.
 - **Sobrescritura opcional de PIDs:** `$XDG_CONFIG_HOME/focusscan/pids_focus_4f27e.toml`.
+- **Preferencias persistentes de UI (último adaptador/MAC/perfil):** `$XDG_CONFIG_HOME/focusscan/ui_state.json`.
 - **Log de diagnóstico ante fallos nativos:** `~/.local/share/focusscan/crash.log`.
 
 ### Esquema SQLite WAL (`src/storage/schema.py`)
@@ -127,9 +128,9 @@ PRAGMA busy_timeout=5000;
 ```
 
 Tablas normalizadas:
-1. **`sessions`**: metadatos (`session_id`, `started_at_utc_ms`, `started_at_mono_ms`, `ended_at_utc_ms`, `vehicle_profile`, `adapter_info`, `transport_type`, `ecu_trans_address`, `polling_profile`, `notes`).
-2. **`samples`**: telemetría numérica compacta con timestamps duales (`ts_mono_ms`, `ts_utc_ms`, `rpm`, `vss_kmh`, `tps_pct`, `load_pct`, `gear_cmd`, `rpm_vss_ratio`, `tft_c`, `ect_c`, `tss_rpm`, `oss_rpm`, `epc_kpa`, `solenoids_mask`, `extra_json`).
-3. **`events`**: marcadores manuales (`manual_fault`), inicio/fin de sesión y origen (`touch`, `keyboard_space`, `gamepad`, `system`).
+1. **`sessions`**: metadatos (`session_id`, `started_at_utc_ms`, `started_at_mono_ms`, `ended_at_utc_ms`, `vehicle_profile`, `adapter_info` con voltaje/PCM/calibración, `transport_type`, `ecu_trans_address`, `polling_profile`, `notes` con snapshot JSON de metadatos ocultos TCM).
+2. **`samples`**: telemetría numérica compacta con timestamps duales (`ts_mono_ms`, `ts_utc_ms`, `rpm`, `vss_kmh`, `tps_pct`, `load_pct`, `gear_cmd`, `rpm_vss_ratio`, `tft_c`, `ect_c`, `tss_rpm`, `oss_rpm`, `epc_kpa`, `solenoids_mask`, `extra_json` con canales extendidos/ocultos como `tcs`, `tss_oss_ratio`, `conv_ratio`, `tft_v`, `tr_mask`, `tcm_tr_aux`, `tcm_aux_11c0`, `tcm_vpwr` y `baro_kpa`).
+3. **`events`**: marcadores manuales (`manual_fault`), inicio/fin de sesión (incluyendo `tcm_meta` y `dtc_protocols_ok` en `notes`) y origen (`touch`, `keyboard_space`, `gamepad`, `system`).
 4. **`dtc_snapshots`**: códigos capturados enlazados opcionalmente a `event_id` (`trigger`, `ecu_address`, `service`, `code`, `status_byte`, `raw_hex`, `description`).
 
 ### Durabilidad ante cortes de energía

@@ -8,6 +8,6 @@
 | [ARQUITECTURA.md](ARQUITECTURA.md) | Diseño modular (`transport`, `obd`, `storage`, `analysis`, `ui`), modelo de concurrencia no bloqueante, esquema SQLite WAL y exportación Apache Parquet. |
 | [PROTOCOLO_FORD_4F27E.md](PROTOCOLO_FORD_4F27E.md) | Detalles HS-CAN (`ATSP6`), autodetección PCM/TCM, catálogo de PIDs/DIDs, fallback TFT `221674 → 221E1C`, lectura multi-protocolo de DTCs y diagnóstico 3.ª/4.ª. |
 | [DESARROLLO_Y_PRUEBAS.md](DESARROLLO_Y_PRUEBAS.md) | Flujo de desarrollo con `uv`, ejecución de pruebas `pytest`/`pytest-qt`, `ruff`, simulador Mock 4F27E y personalización de `pids_focus_4f27e.toml`. |
-| [ROADMAP.md](ROADMAP.md) | Seguimiento verificable por hitos (Hitos 1–4 completados). |
+| [ROADMAP.md](ROADMAP.md) | Seguimiento verificable por hitos (Hitos 1–5 completados, incluida validación en vehículo real `5M5P-14C337-EA`). |
 
 > Nota: `README.md` y `AGENTS.md` permanecen en la raíz del repositorio por convención estándar de GitHub y carga automática de contexto de agente.

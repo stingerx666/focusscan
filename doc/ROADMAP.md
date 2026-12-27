@@ -113,3 +113,19 @@ Seguimiento por hitos verificables del proyecto **FocusScan**. Cada hito solo se
 - [x] Pruebas unitarias del detector de patinamiento en 3.ª y pérdida de 4.ª (casos positivos con el escenario simulado y casos negativos sin falsos positivos en conducción normal y cambios normales 1→2→3→4).
 - [x] Pruebas de integración + `pytest-qt`: cargar sesión grabada por el simulador (SQLite y Parquet), detectar el episodio 3.ª/4.ª, verificar correlación con TFT y DTCs, y renderizar la vista de análisis en `1280x800`.
 - [x] `QT_QPA_PLATFORM=offscreen uv run pytest` y `uv run ruff check src tests` en verde.
+
+---
+
+## Hito 5: Validación y Optimización en Vehículo Real (Ford Focus Mk2.5 2010 · TCM `5M5P-14C337-EA`)
+
+**Objetivo:** Validar la captura sobre hardware OBD2 Bluetooth real (Vgate `ELM327 v2.3` RFCOMM/BLE) conectado a un Ford Focus Mk2.5 2010 con transmisión **4F27E**, corregir particularidades del bus HS-CAN real e incorporar todos los canales internos del TCM para pruebas en carretera.
+
+### Entregables
+- [x] Fallback automático de direccionamiento PCM `7E0 → 7DF` para Modo `01` y Modo `03`/`07`/`0A` (con `ATCRA 7E8`) y limpieza segura de filtros CAN (`ATCRA` + `ATAR`).
+- [x] Optimización de Hz en ELM327/Vgate mediante sufijo de 1 trama esperada (`010C1`, `2211B31`) con fallback automático para clones y *backoff* por señal no soportada.
+- [x] Escaneo y mapeo verificado en vehículo real (`5M5P-14C337-EA`) del perfil **`road_5m5p_complete`**: `TSS (2211B4)`, `OSS (2211B5)`, `TCS (2211B8)`, `conv_ratio (2211BA)`, `TFTV (2211BD)`, selector real `PRNDL (2211B6/2211B7)`, presión `EPC (2211C0)`, `VPWR (0142)`, `BARO (0133)`, relación interna derivada `tss_oss_ratio` y snapshot de metadatos ocultos TCM (`0904`, `1A80`, contadores OBD2).
+- [x] Protección contra falsos negativos en `ratios.py` (sesiones sin RPM/VSS o estacionarias) y persistencia de último adaptador/perfil Bluetooth (`~/.config/focusscan/ui_state.json` + flags CLI `--rfcomm` / `--ble`).
+
+### Criterio de validación (Hito 5)
+- [x] Grabación real verificada con 100% de cobertura en PCM + TCM, 0 errores de señal, 6/6 servicios DTC activos (`7E0` y `7E1`) y captura completa de registros ocultos.
+- [x] Nuevas pruebas unitarias de regresión (`54 passed`), `ruff check` y `ruff format --check` en verde.
