@@ -47,16 +47,16 @@ class _SessionListWorker(QObject):
         self.db_path = db_path
         self._thread: threading.Thread | None = None
 
-    def isRunning(self) -> bool:
+    def is_running(self) -> bool:
         return self._thread is not None and self._thread.is_alive()
 
     def wait(self, timeout_ms: int = 2500) -> bool:
         if self._thread is not None and self._thread.is_alive():
             self._thread.join(timeout=timeout_ms / 1000.0)
-        return not self.isRunning()
+        return not self.is_running()
 
     def start(self) -> None:
-        if self.isRunning():
+        if self.is_running():
             return
         self._thread = threading.Thread(
             target=self._run,
@@ -100,16 +100,16 @@ class _SessionLoadWorker(QObject):
         self.parquet_samples_path = parquet_samples_path
         self._thread: threading.Thread | None = None
 
-    def isRunning(self) -> bool:
+    def is_running(self) -> bool:
         return self._thread is not None and self._thread.is_alive()
 
     def wait(self, timeout_ms: int = 2500) -> bool:
         if self._thread is not None and self._thread.is_alive():
             self._thread.join(timeout=timeout_ms / 1000.0)
-        return not self.isRunning()
+        return not self.is_running()
 
     def start(self) -> None:
-        if self.isRunning():
+        if self.is_running():
             return
         self._thread = threading.Thread(
             target=self._run,
@@ -167,16 +167,16 @@ class _ReportExportWorker(QObject):
         self.output_dir = output_dir
         self._thread: threading.Thread | None = None
 
-    def isRunning(self) -> bool:
+    def is_running(self) -> bool:
         return self._thread is not None and self._thread.is_alive()
 
     def wait(self, timeout_ms: int = 2500) -> bool:
         if self._thread is not None and self._thread.is_alive():
             self._thread.join(timeout=timeout_ms / 1000.0)
-        return not self.isRunning()
+        return not self.is_running()
 
     def start(self) -> None:
-        if self.isRunning():
+        if self.is_running():
             return
         self._thread = threading.Thread(
             target=self._run,
@@ -413,7 +413,7 @@ class AnalysisView(QWidget):
 
     def refresh_sessions_async(self) -> None:
         """Refresh SQLite WAL session dropdown in a background thread (never blocks Qt UI)."""
-        if self._list_worker is not None and self._list_worker.isRunning():
+        if self._list_worker is not None and self._list_worker.is_running():
             return
         self.refresh_button.setEnabled(False)
         worker = _SessionListWorker(db_path=self.db_path, parent=self)
@@ -495,9 +495,9 @@ class AnalysisView(QWidget):
         parquet_samples_path: Path | None = None,
     ) -> None:
         if self._load_worker is not None:
-            if self._load_worker.isRunning():
+            if self._load_worker.is_running():
                 self._load_worker.wait(2000)
-            if not self._load_worker.isRunning():
+            if not self._load_worker.is_running():
                 self._load_worker.deleteLater()
                 self._load_worker = None
 
@@ -742,7 +742,7 @@ class AnalysisView(QWidget):
     def export_current_report(self) -> None:
         if self._current_analysis is None:
             return
-        if self._report_worker is not None and self._report_worker.isRunning():
+        if self._report_worker is not None and self._report_worker.is_running():
             return
         self.export_report_button.setEnabled(False)
         self.status_message.emit("Exportando reporte diagnóstico (JSON/MD + Parquet)...")
@@ -781,7 +781,7 @@ class AnalysisView(QWidget):
         for attr in ("_list_worker", "_load_worker", "_report_worker"):
             w = getattr(self, attr)
             if w is not None:
-                if w.isRunning():
+                if w.is_running():
                     w.wait(2500)
                 w.deleteLater()
                 setattr(self, attr, None)

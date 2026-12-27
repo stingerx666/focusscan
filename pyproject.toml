@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "focusscan"
 version = "0.1.0"
-description = "Diagnóstico y telemetría OBD2/UDS en tiempo real para Ford Focus Mk2.5 (4F27E) en Linux y Steam Deck"
+description = "Real-time OBD2/UDS diagnostics and telemetry for Ford Focus Mk2.5 (4F27E) on Linux and Steam Deck"
 requires-python = ">=3.11"
 license = { text = "MIT" }
 dependencies = [
@@ -48,5 +48,5 @@ target-version = "py311"
 src = ["src", "tests"]
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "UP", "B", "SIM"]
+select = ["E", "W", "F", "I", "N", "UP", "B", "SIM"]
 ignore = ["B008"]

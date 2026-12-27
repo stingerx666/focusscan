@@ -440,16 +440,16 @@ class ParquetExportWorker(QObject):
         self._flush_callback = flush_callback
         self._thread: threading.Thread | None = None
 
-    def isRunning(self) -> bool:
+    def is_running(self) -> bool:
         return self._thread is not None and self._thread.is_alive()
 
     def wait(self, timeout_ms: int = 3000) -> bool:
         if self._thread is not None and self._thread.is_alive():
             self._thread.join(timeout=timeout_ms / 1000.0)
-        return not self.isRunning()
+        return not self.is_running()
 
     def start(self) -> None:
-        if self.isRunning():
+        if self.is_running():
             return
         self._thread = threading.Thread(
             target=self._run,

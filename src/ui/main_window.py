@@ -273,7 +273,7 @@ class MainWindow(QMainWindow):
             if not session_id or not db_path.is_file():
                 self.status_bar.showMessage("No hay sesión grabada disponible para exportar")
                 return
-            if self._export_worker is not None and self._export_worker.isRunning():
+            if self._export_worker is not None and self._export_worker.is_running():
                 return
 
             self.controls.set_export_enabled(False)
@@ -313,11 +313,11 @@ class MainWindow(QMainWindow):
         self.controls.set_export_enabled(True)
         self.status_bar.showMessage(err)
 
-    def closeEvent(self, event: QCloseEvent) -> None:
+    def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
         if self.gamepad is not None:
             self.gamepad.stop()
         self.analysis_view.shutdown()
-        if self._export_worker is not None and self._export_worker.isRunning():
+        if self._export_worker is not None and self._export_worker.is_running():
             self._export_worker.wait(3000)
         self.worker.shutdown()
         super().closeEvent(event)
