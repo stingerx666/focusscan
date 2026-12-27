@@ -30,6 +30,30 @@ plausible_max_c = 160.0
 scale = 1.0
 offset_c = 0.0
 
+[polling_profiles.road_5m5p_complete]
+label = "Carretera 4F27E Total (TSS/OSS/TCS/Ocultos)"
+description = "Perfil verificado en vivo (5M5P-14C337-EA): alta frecuencia en RPM/VSS/TPS/Carga/Marcha/TSS/OSS/TCS + TFT/TFTV/VPWR/TR y registros ocultos cada 3s."
+high_priority = ["rpm", "vss", "tps", "load", "gear_cmd", "tss_5m5p", "oss", "tcs"]
+low_priority = [
+    "tft_primary",
+    "tft_v",
+    "conv_ratio",
+    "tr_mask",
+    "tcm_tr_aux",
+    "tcm_flags",
+    "tcm_aux_11b0",
+    "tcm_aux_11c0",
+    "tcm_aux_11c1",
+    "tcm_aux_163b",
+    "tcm_aux_090b",
+    "tcm_aux_0920",
+    "tcm_aux_094a",
+    "ect",
+    "tcm_vpwr",
+    "baro_kpa",
+]
+low_priority_interval_s = 3.0
+
 [polling_profiles.diag_3_4_max_hz]
 label = "Diagnóstico 3.ª/4.ª (Máx. Hz)"
 description = "Minimiza tráfico CAN para maximizar frecuencia en RPM, VSS, TPS, Carga y Marcha."
@@ -225,3 +249,215 @@ offset = 0.0
 unit = "bitmask"
 optional = true
 bit_labels = ["SSA", "SSB", "SSC", "SSD", "SSE", "TCC"]
+
+# ---------------------------------------------------------------------------
+# Señales verificadas en vivo en TCM Ford Focus Mk2.5 4F27E (5M5P-14C337-EA)
+# ---------------------------------------------------------------------------
+
+[signals.tss_5m5p]
+name = "Velocidad eje de turbina (TSS/ISS 2211B4)"
+command = "2211B4"
+response_prefix = "6211B4"
+ecu = "trans"
+priority = "high"
+data_bytes = 2
+signed = false
+scale = 0.25
+offset = 0.0
+unit = "rpm"
+optional = true
+
+[signals.tcs]
+name = "Deslizamiento convertidor de par (TCS 2211B8)"
+command = "2211B8"
+response_prefix = "6211B8"
+ecu = "trans"
+priority = "high"
+data_bytes = 2
+signed = true
+scale = 0.25
+offset = 0.0
+unit = "rpm"
+optional = true
+
+[signals.conv_ratio]
+name = "Relación de velocidad del convertidor (TSS/RPM 2211BA)"
+command = "2211BA"
+response_prefix = "6211BA"
+ecu = "trans"
+priority = "low"
+data_bytes = 2
+signed = false
+scale = 0.00006103515625
+offset = 0.0
+unit = "ratio"
+optional = true
+
+[signals.tft_v]
+name = "Voltaje sensor TFT (TFTV 2211BD)"
+command = "2211BD"
+response_prefix = "6211BD"
+ecu = "trans"
+priority = "low"
+data_bytes = 2
+signed = false
+scale = 0.0000762939453125
+offset = 0.0
+unit = "V"
+optional = true
+
+[signals.tr_mask]
+name = "Sensor de rango digital PRNDL (TR_D 2211B7)"
+command = "2211B7"
+response_prefix = "6211B7"
+ecu = "trans"
+priority = "low"
+data_bytes = 2
+signed = false
+scale = 1.0
+offset = 0.0
+unit = "bitmask"
+optional = true
+
+[signals.tcm_vpwr]
+name = "Voltaje interno módulo TCM (VPWR 0142)"
+command = "0142"
+response_prefix = "4142"
+ecu = "pcm"
+priority = "low"
+data_bytes = 2
+signed = false
+scale = 0.001
+offset = 0.0
+unit = "V"
+optional = true
+
+[signals.baro_kpa]
+name = "Presión barométrica (BARO 0133)"
+command = "0133"
+response_prefix = "4133"
+ecu = "pcm"
+priority = "low"
+data_bytes = 1
+signed = false
+scale = 1.0
+offset = 0.0
+unit = "kPa"
+optional = true
+
+[signals.tcm_flags]
+name = "Entradas/banderas digitales TCM (221100)"
+command = "221100"
+response_prefix = "621100"
+ecu = "trans"
+priority = "low"
+data_bytes = 4
+signed = false
+scale = 1.0
+offset = 0.0
+unit = "bitmask"
+optional = true
+
+[signals.tcm_tr_aux]
+name = "Estado interno rango/ciclo TCM (2211B6)"
+command = "2211B6"
+response_prefix = "6211B6"
+ecu = "trans"
+priority = "low"
+data_bytes = 1
+signed = false
+scale = 1.0
+offset = 0.0
+unit = "raw"
+optional = true
+
+[signals.tcm_aux_11b0]
+name = "Registro interno TCM 2211B0"
+command = "2211B0"
+response_prefix = "6211B0"
+ecu = "trans"
+priority = "low"
+data_bytes = 2
+signed = false
+scale = 1.0
+offset = 0.0
+unit = "raw"
+optional = true
+
+[signals.tcm_aux_11c0]
+name = "Registro interno TCM 2211C0"
+command = "2211C0"
+response_prefix = "6211C0"
+ecu = "trans"
+priority = "low"
+data_bytes = 1
+signed = false
+scale = 1.0
+offset = 0.0
+unit = "raw"
+optional = true
+
+[signals.tcm_aux_11c1]
+name = "Registro interno TCM 2211C1"
+command = "2211C1"
+response_prefix = "6211C1"
+ecu = "trans"
+priority = "low"
+data_bytes = 2
+signed = false
+scale = 1.0
+offset = 0.0
+unit = "raw"
+optional = true
+
+[signals.tcm_aux_163b]
+name = "Registro interno TCM 22163B"
+command = "22163B"
+response_prefix = "62163B"
+ecu = "trans"
+priority = "low"
+data_bytes = 2
+signed = true
+scale = 1.0
+offset = 0.0
+unit = "raw"
+optional = true
+
+[signals.tcm_aux_090b]
+name = "Registro interno TCM 22090B"
+command = "22090B"
+response_prefix = "62090B"
+ecu = "trans"
+priority = "low"
+data_bytes = 1
+signed = false
+scale = 1.0
+offset = 0.0
+unit = "raw"
+optional = true
+
+[signals.tcm_aux_0920]
+name = "Registro extendido control/adaptativos TCM (220920)"
+command = "220920"
+response_prefix = "620920"
+ecu = "trans"
+priority = "low"
+data_bytes = 4
+signed = false
+scale = 1.0
+offset = 0.0
+unit = "bitmask"
+optional = true
+
+[signals.tcm_aux_094a]
+name = "Canal auxiliar TCM 22094A"
+command = "22094A"
+response_prefix = "62094A"
+ecu = "trans"
+priority = "low"
+data_bytes = 2
+signed = false
+scale = 0.25
+offset = 0.0
+unit = "raw"
+optional = true

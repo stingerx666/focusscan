@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import json
 import os
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 APP_DIR_NAME = "focusscan"
 DEFAULT_PID_CONFIG_FILENAME = "pids_focus_4f27e.toml"
+UI_STATE_FILENAME = "ui_state.json"
 
 
 def get_data_dir() -> Path:
@@ -43,6 +46,31 @@ def ensure_user_dirs() -> tuple[Path, Path, Path]:
     for directory in (cfg, sessions, exports):
         directory.mkdir(parents=True, exist_ok=True)
     return cfg, sessions, exports
+
+
+def load_ui_state() -> dict[str, Any]:
+    """Load persisted user-space UI preferences (last Bluetooth transport/MAC/profile)."""
+    path = get_config_dir() / UI_STATE_FILENAME
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def save_ui_state(state: dict[str, Any]) -> None:
+    """Persist user-space UI preferences atomically under ~/.config/focusscan/."""
+    try:
+        cfg_dir = get_config_dir()
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        target = cfg_dir / UI_STATE_FILENAME
+        tmp = target.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(state, indent=2, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(target)
+    except OSError:
+        pass
 
 
 def find_default_pid_config_path() -> Path:

@@ -313,12 +313,25 @@ async def read_transmission_dtcs(
             )
 
             # Standard OBD2: Mode 03 (Stored), Mode 07 (Pending), Mode 0A (Permanent)
+            # Some Ford Focus Mk2.5 PCMs reject physical 7E0 Mode 03/07 with 7F xx 11 and
+            # require functional 7DF while keeping ATCRA 7E8 to isolate PCM replies.
+            obd_functional_fallback = False
             for cmd, resp_sid in (("03", 0x43), ("07", 0x47), ("0A", 0x4A)):
+                active_tx = "7DF" if obd_functional_fallback else ecu_addr
                 try:
+                    if active_tx != client.current_tx_header:
+                        await client.set_header(
+                            active_tx, rx_filter=rx_filter, use_rx_filter=rx_filter is not None
+                        )
                     raw = await client.request_raw(cmd, timeout=timeout)
                     payload = parse_obd_response(raw, sent_command=cmd)
                     codes = parse_obd_mode03_07(payload, expected_response_sid=resp_sid)
-                    protocols_responded.add(f"{ecu_addr}:{cmd}")
+                    proto_tag = (
+                        f"{ecu_addr}:{cmd}(7DF)"
+                        if active_tx == "7DF" and ecu_addr != "7DF"
+                        else f"{ecu_addr}:{cmd}"
+                    )
+                    protocols_responded.add(proto_tag)
                     ts_mono, ts_utc = now_timestamps()
                     for code in codes:
                         records.append(
@@ -343,7 +356,43 @@ async def read_transmission_dtcs(
                     errors.append(f"{ecu_addr}:{cmd} -> {exc}")
                     continue
                 except ObdProtocolError:
+                    # Retry via functional 7DF + ATCRA rx_filter if physical ECU rejected service
+                    if not obd_functional_fallback and ecu_addr != "7DF" and rx_filter is not None:
+                        try:
+                            await client.set_header("7DF", rx_filter=rx_filter, use_rx_filter=True)
+                            raw = await client.request_raw(cmd, timeout=timeout)
+                            payload = parse_obd_response(raw, sent_command=cmd)
+                            codes = parse_obd_mode03_07(payload, expected_response_sid=resp_sid)
+                            obd_functional_fallback = True
+                            protocols_responded.add(f"{ecu_addr}:{cmd}(7DF)")
+                            ts_mono, ts_utc = now_timestamps()
+                            for code in codes:
+                                records.append(
+                                    DtcRecord(
+                                        session_id=session_id,
+                                        event_id=event_id,
+                                        ts_mono_ms=ts_mono,
+                                        ts_utc_ms=ts_utc,
+                                        trigger=trigger,
+                                        ecu_address=ecu_addr,
+                                        service=cmd,
+                                        code=code,
+                                        status_byte=None,
+                                        raw_hex=payload.hex().upper(),
+                                        description=describe_dtc(code),
+                                    )
+                                )
+                        except TransportNotConnectedError:
+                            raise
+                        except (TransportError, ObdProtocolError):
+                            pass
                     continue
+
+            # Restore physical ECU header before UDS 19 02 and Ford KWP 18 00
+            if client.current_tx_header != ecu_addr:
+                await client.set_header(
+                    ecu_addr, rx_filter=rx_filter, use_rx_filter=rx_filter is not None
+                )
 
             # UDS 19 02 FF (with automatic fallback to 19 02 8F for stricter Ford strategies)
             uds_ok = False

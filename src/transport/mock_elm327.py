@@ -38,6 +38,7 @@ class MockScenarioConfig:
     initial_time_s: float = 0.0
     gear_half_step_encoding: bool = True  # True: 2=1st, 4=2nd, 6=3rd, 8=4th
     dtc_protocol: str = "uds"  # "uds" | "uds_8f_only" | "kwp_1800_only"
+    pcm_functional_only: bool = False  # True mimics Focus Mk2.5 PCM rejecting 7E0 Mode 01/03/07
 
 
 @dataclass(slots=True)
@@ -404,6 +405,10 @@ class MockElm327Transport(BaseTransport):
         return "7E8"
 
     def _handle_obd_uds(self, cmd: str) -> str:
+        # Strip optional ELM327 single-digit expected-response-count suffix (e.g. 010C1, 2211B31)
+        if len(cmd) >= 5 and len(cmd) % 2 == 1 and cmd[-1] in "123456789":
+            cmd = cmd[:-1]
+
         state = self.get_current_state()
         target = self._tx_header
         trans_ecu = self.config.trans_ecu.upper()
@@ -412,6 +417,9 @@ class MockElm327Transport(BaseTransport):
 
         # Standard SAE J1979 Mode 01 (PCM responds on 7DF or 7E0)
         if cmd.startswith("01") and target in ("7DF", "7E0"):
+            if self.config.pcm_functional_only and target == "7E0":
+                payload = bytes([0x7F, 0x01, 0x11])
+                return _format_isotp_frames(payload, pcm_rx, self._headers, self._spaces) + "\r\n>"
             if cmd == "0100":
                 payload = bytes([0x41, 0x00, 0xBE, 0x3F, 0xB8, 0x13])
                 return _format_isotp_frames(payload, pcm_rx, self._headers, self._spaces) + "\r\n>"
@@ -438,10 +446,16 @@ class MockElm327Transport(BaseTransport):
 
         # Mode 03 (stored), Mode 07 (pending), and Mode 0A (permanent DTCs)
         if cmd in ("03", "07", "0A"):
+            if self.config.pcm_functional_only and target == "7E0":
+                svc_req = int(cmd, 16)
+                payload = bytes([0x7F, svc_req, 0x11])
+                return _format_isotp_frames(payload, pcm_rx, self._headers, self._spaces) + "\r\n>"
             stored, pending, _ = self._active_dtcs()
             dtcs = stored if cmd in ("03", "0A") else pending
-            # Only report transmission DTCs when addressing trans_ecu or broadcast 7DF
-            if target not in ("7DF", trans_ecu):
+            # Report transmission DTCs only for trans_ecu or unfiltered 7DF broadcast
+            if (
+                target == "7DF" and self._rx_filter == "7E8" and trans_ecu != "7E0"
+            ) or target not in ("7DF", trans_ecu):
                 dtcs = []
             svc_resp = {"03": 0x43, "07": 0x47, "0A": 0x4A}[cmd]
             payload = bytearray([svc_resp, len(dtcs)])

@@ -39,6 +39,22 @@ def test_load_default_focus_4f27e_config() -> None:
         assert extended in full.high_priority
         assert extended in cfg.signals
 
+    road = cfg.get_profile("road_5m5p_complete")
+    for key in ("rpm", "vss", "tps", "load", "gear_cmd", "tss_5m5p", "oss", "tcs"):
+        assert key in road.high_priority
+    for key in ("tft_primary", "tft_v", "conv_ratio", "tr_mask", "tcm_vpwr", "baro_kpa", "ect"):
+        assert key in road.low_priority
+    # Verified live 5M5P-14C337-EA byte decodings
+    assert cfg.signals["tss_5m5p"].decode_bytes(bytes([0x0A, 0xAC])) == pytest.approx(683.0)
+    assert cfg.signals["tcs"].decode_bytes(bytes([0x00, 0xCF])) == pytest.approx(51.75)
+    assert cfg.signals["conv_ratio"].decode_bytes(bytes([0x3A, 0xC0])) == pytest.approx(
+        15040 / 16384
+    )
+    assert cfg.signals["tft_v"].decode_bytes(bytes([0x87, 0x80])) == pytest.approx(
+        0x8780 * 5.0 / 65536
+    )
+    assert cfg.signals["tcm_vpwr"].decode_bytes(bytes([0x34, 0x8A])) == pytest.approx(13.45)
+
 
 def test_signal_decoding_standard_and_ford_dids() -> None:
     cfg = load_pid_config()

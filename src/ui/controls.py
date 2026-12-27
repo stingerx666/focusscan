@@ -14,7 +14,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
-from config import FocusScanConfig
+from config import FocusScanConfig, load_ui_state, save_ui_state
 from models import TransportType
 from transport.base import DiscoveredDevice
 from transport.rfcomm import list_rfcomm_serial_devices
@@ -160,7 +160,39 @@ class ControlsBar(QFrame):
 
         if default_mock:
             self.transport_combo.setCurrentIndex(0)
+        else:
+            self._restore_ui_state()
         self._on_transport_kind_changed()
+
+    def _restore_ui_state(self) -> None:
+        state = load_ui_state()
+        saved_mac = str(state.get("rfcomm_mac", "")).strip()
+        if saved_mac:
+            self.mac_input.setText(saved_mac)
+        saved_ble = str(state.get("ble_address", "")).strip()
+        if saved_ble:
+            self.address_combo.setEditText(saved_ble)
+        saved_transport = str(state.get("transport_type", "")).strip()
+        if saved_transport:
+            for idx in range(self.transport_combo.count()):
+                if str(self.transport_combo.itemData(idx)) == saved_transport:
+                    self.transport_combo.setCurrentIndex(idx)
+                    break
+        saved_profile = str(state.get("profile_key", "")).strip()
+        if saved_profile:
+            p_idx = self.profile_combo.findData(saved_profile)
+            if p_idx >= 0:
+                self.profile_combo.setCurrentIndex(p_idx)
+
+    def _persist_ui_state(self, req: TransportRequest) -> None:
+        state = load_ui_state()
+        state["transport_type"] = str(req.transport_type)
+        state["profile_key"] = self.current_profile_key()
+        if req.transport_type == TransportType.RFCOMM_SOCKET and req.address.strip():
+            state["rfcomm_mac"] = req.address.strip().upper()
+        elif req.transport_type == TransportType.BLE and req.address.strip():
+            state["ble_address"] = req.address.strip()
+        save_ui_state(state)
 
     def current_transport_type(self) -> TransportType:
         return TransportType(self.transport_combo.currentData())
@@ -197,7 +229,7 @@ class ControlsBar(QFrame):
             self._refresh_rfcomm_devices()
         elif kind == TransportType.BLE:
             self.scan_button.setText("Escanear BLE")
-            if self.address_combo.count() == 0:
+            if self.address_combo.count() == 0 and not self.address_combo.currentText().strip():
                 self.address_combo.setEditText("")
         self.mock_fault_button.setVisible(self._connected and kind == TransportType.MOCK)
 
@@ -238,7 +270,10 @@ class ControlsBar(QFrame):
         if self._connected:
             self.disconnect_requested.emit()
         else:
-            self.connect_requested.emit(self.build_transport_request())
+            req = self.build_transport_request()
+            if req.transport_type != TransportType.MOCK:
+                self._persist_ui_state(req)
+            self.connect_requested.emit(req)
 
     def _on_record_clicked(self) -> None:
         self.record_button.setEnabled(False)

@@ -46,6 +46,20 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Desactivar escucha de gamepad Linux (/dev/input/js*)",
     )
+    parser.add_argument(
+        "--rfcomm",
+        type=str,
+        default=None,
+        metavar="MAC",
+        help="Seleccionar y auto-conectar Bluetooth Clásico RFCOMM por dirección MAC",
+    )
+    parser.add_argument(
+        "--ble",
+        type=str,
+        default=None,
+        metavar="ADDR",
+        help="Seleccionar y auto-conectar adaptador Bluetooth BLE por dirección",
+    )
     return parser
 
 
@@ -69,6 +83,7 @@ def main(argv: list[str] | None = None) -> int:
 
     from PySide6.QtWidgets import QApplication
 
+    from models import TransportType
     from ui.main_window import MainWindow
 
     app = QApplication.instance() or QApplication(sys.argv)
@@ -79,9 +94,20 @@ def main(argv: list[str] | None = None) -> int:
         steamdeck_mode=args.steamdeck,
         enable_gamepad=not args.no_gamepad,
     )
+    if args.rfcomm and not args.mock:
+        idx = window.controls.transport_combo.findData(TransportType.RFCOMM_SOCKET)
+        if idx >= 0:
+            window.controls.transport_combo.setCurrentIndex(idx)
+        window.controls.mac_input.setText(args.rfcomm.strip().upper())
+    elif args.ble and not args.mock:
+        idx = window.controls.transport_combo.findData(TransportType.BLE)
+        if idx >= 0:
+            window.controls.transport_combo.setCurrentIndex(idx)
+        window.controls.address_combo.setEditText(args.ble.strip())
+
     window.show()
 
-    if args.mock:
+    if args.mock or args.rfcomm or args.ble:
         window.controls.connect_button.click()
 
     return int(app.exec())

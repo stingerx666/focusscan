@@ -187,7 +187,12 @@ def parse_obd_response(raw_response: str, sent_command: str | None = None) -> by
     # Strip echoed command line if an ELM327 clone ignored ATE0
     if sent_command and len(lines) > 1:
         sent_compact = sent_command.replace(" ", "").upper()
-        if lines[0].replace(" ", "") == sent_compact:
+        first_compact = lines[0].replace(" ", "")
+        if first_compact == sent_compact or (
+            len(first_compact) == len(sent_compact) + 1
+            and first_compact.startswith(sent_compact)
+            and first_compact[-1] in "123456789"
+        ):
             lines = lines[1:]
 
     # Case 1: ATH0 indexed multi-frame ('00F' + '0: ...' / '1: ...')
@@ -220,6 +225,8 @@ class Elm327Client:
         self._current_timeout_hex: str = "19"
         self._capabilities: AdapterCapabilities | None = None
         self._header_switches: int = 0
+        self._supports_frame_count_hint: bool = True
+        self._frame_count_hint_verified: bool = False
 
     @property
     def capabilities(self) -> AdapterCapabilities | None:
@@ -271,9 +278,24 @@ class Elm327Client:
         self._current_tx_header = "7DF"
         self._current_rx_filter = None
         self._header_switches = 0
+        self._supports_frame_count_hint = True
+        self._frame_count_hint_verified = False
 
         upper_id = adapter_id.upper()
         is_stn = any(tag in upper_id for tag in ("STN", "VLINKER", "OBDLINK"))
+        if not is_stn:
+            try:
+                sti_resp = await self.transport.send_command("STI", timeout=0.8)
+                if (
+                    sti_resp
+                    and "?" not in sti_resp
+                    and "ERROR" not in sti_resp.upper()
+                    and any(tag in sti_resp.upper() for tag in ("STN", "VLINKER", "OBDLINK"))
+                ):
+                    is_stn = True
+                    adapter_id = f"{adapter_id} ({sti_resp.splitlines()[-1].strip()})"
+            except Exception:
+                pass
         self._capabilities = AdapterCapabilities(
             adapter_id=adapter_id or "ELM327",
             is_stn=is_stn,
@@ -317,29 +339,69 @@ class Elm327Client:
         if use_rx_filter:
             norm_filter = rx_filter.strip().upper().zfill(3) if rx_filter else None
             if norm_filter != self._current_rx_filter:
-                cmd = f"ATCRA {norm_filter}" if norm_filter else "ATAR"
-                resp = await self.transport.send_command(cmd, timeout=1.0)
-                if "?" not in resp and "ERROR" not in resp.upper():
-                    self._current_rx_filter = norm_filter
+                if norm_filter:
+                    resp = await self.transport.send_command(f"ATCRA {norm_filter}", timeout=1.0)
+                    if "?" not in resp and "ERROR" not in resp.upper():
+                        self._current_rx_filter = norm_filter
+                else:
+                    # Send both ATCRA (no args) and ATAR to clear CAN filters reliably across
+                    # genuine ELM327 v1.4b+/v2.3, Vgate, and clone firmwares.
+                    await self.transport.send_command("ATCRA", timeout=1.0)
+                    resp = await self.transport.send_command("ATAR", timeout=1.0)
+                    if "?" not in resp and "ERROR" not in resp.upper():
+                        self._current_rx_filter = None
 
     async def request_raw(
         self,
         command: str,
         tx_header: str | None = None,
         timeout: float = 1.5,
+        expected_frames: int | None = None,
     ) -> str:
         """Send an OBD/UDS command with optional cached header switch and return cleaned text."""
         if tx_header is not None:
             await self.set_header(tx_header)
-        return await self.transport.send_command(command.strip().upper(), timeout=timeout)
+        cmd = command.strip().upper().replace(" ", "")
+        use_hint = (
+            self._supports_frame_count_hint
+            and expected_frames is not None
+            and 1 <= expected_frames <= 9
+        )
+        wire_cmd = f"{cmd}{expected_frames}" if use_hint else cmd
+        raw = await self.transport.send_command(wire_cmd, timeout=timeout)
+        if use_hint:
+            upper_raw = raw.strip().upper()
+            if upper_raw == "?" or (
+                not self._frame_count_hint_verified
+                and any(tok in upper_raw for tok in ("NO DATA", "ERROR"))
+            ):
+                # Fallback cleanly if adapter/clone does not understand trailing frame-count digit
+                retry_raw = await self.transport.send_command(cmd, timeout=timeout)
+                retry_upper = retry_raw.strip().upper()
+                if upper_raw == "?" or (
+                    retry_upper
+                    and retry_upper != "?"
+                    and not any(tok in retry_upper for tok in _ERROR_TOKENS)
+                ):
+                    self._supports_frame_count_hint = False
+                return retry_raw
+            if upper_raw and not any(tok in upper_raw for tok in _ERROR_TOKENS):
+                self._frame_count_hint_verified = True
+        return raw
 
     async def request_bytes(
         self,
         command: str,
         tx_header: str | None = None,
         timeout: float = 1.5,
+        expected_frames: int | None = None,
     ) -> bytes:
         """Send an OBD/UDS command and return reassembled ISO-TP payload bytes."""
-        cmd = command.strip().upper()
-        raw = await self.request_raw(cmd, tx_header=tx_header, timeout=timeout)
+        cmd = command.strip().upper().replace(" ", "")
+        raw = await self.request_raw(
+            cmd,
+            tx_header=tx_header,
+            timeout=timeout,
+            expected_frames=expected_frames,
+        )
         return parse_obd_response(raw, sent_command=cmd)

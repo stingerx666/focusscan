@@ -27,6 +27,7 @@ from obd.ecus import (
     DetectedEcuProfile,
     autodetect_transmission_ecu,
     group_signals_by_header,
+    read_tcm_hidden_metadata,
 )
 from obd.elm327 import AdapterCapabilities, Elm327Client, ObdProtocolError
 from obd.pids import SignalDecoder
@@ -104,6 +105,10 @@ class PollingScheduler:
         self._cycle_timestamps: deque[float] = deque(maxlen=25)
         self._metrics = SchedulerMetrics()
         self._consecutive_transport_error_cycles: int = 0
+        self._signal_fail_counts: dict[str, int] = {}
+        self._signal_ok_counts: dict[str, int] = {}
+        self._backoff_threshold: int = 5
+        self._backoff_stride: int = 20
 
         self._running = False
         self._stop_event = asyncio.Event()
@@ -167,6 +172,14 @@ class PollingScheduler:
             targets.append(self._detected_ecu.trans_tx)
         return tuple(targets)
 
+    def _should_skip_signal(self, sig_key: str, cycle_idx: int) -> bool:
+        """Back off persistently unsupported signals so they do not throttle overall Hz."""
+        fails = self._signal_fail_counts.get(sig_key, 0)
+        if fails < self._backoff_threshold:
+            return False
+        # Retry periodically in case the module wakes up later
+        return (cycle_idx % self._backoff_stride) != 0
+
     def _get_fresh_low_value(self, key: str | None, now_mono: float) -> float | None:
         """Return cached low-priority reading only if not stale (>4 intervals / 15 s)."""
         if not key:
@@ -213,6 +226,27 @@ class PollingScheduler:
         self._cycle_timestamps.clear()
         self._metrics = SchedulerMetrics()
         self._consecutive_transport_error_cycles = 0
+        self._signal_fail_counts.clear()
+        self._signal_ok_counts.clear()
+
+        tcm_meta = await read_tcm_hidden_metadata(
+            self.client,
+            trans_tx=detected.trans_tx,
+            trans_rx=detected.trans_rx,
+        )
+
+        adapter_parts = [caps.adapter_id]
+        if caps.battery_voltage is not None:
+            adapter_parts.append(f"{caps.battery_voltage:.1f}V")
+        if detected.pcm_tx != self.config.vehicle.pcm_tx:
+            adapter_parts.append(f"PCM:{detected.pcm_tx}")
+        if "cal_id" in tcm_meta:
+            adapter_parts.append(str(tcm_meta["cal_id"]))
+        adapter_summary = " · ".join(adapter_parts)
+
+        session_notes = notes
+        if not session_notes and tcm_meta:
+            session_notes = json.dumps(tcm_meta, ensure_ascii=False)
 
         ts_mono, ts_utc = now_timestamps()
         meta = SessionMeta(
@@ -220,12 +254,24 @@ class PollingScheduler:
             started_at_utc_ms=ts_utc,
             started_at_mono_ms=ts_mono,
             vehicle_profile=self.config.vehicle.name,
-            adapter_info=caps.adapter_id,
+            adapter_info=adapter_summary,
             transport_type=str(self.client.transport.transport_type),
             ecu_trans_address=detected.trans_tx,
             polling_profile=self._profile.key,
-            notes=notes,
+            notes=session_notes,
         )
+
+        scan_res = await read_transmission_dtcs(
+            self.client,
+            session_id=meta.session_id,
+            trigger=DtcTrigger.SESSION_START,
+            ecus=self._ecu_scan_targets(),
+        )
+        start_notes_dict: dict[str, object] = {}
+        if tcm_meta:
+            start_notes_dict["tcm_meta"] = tcm_meta
+        if scan_res.protocols_responded:
+            start_notes_dict["dtc_protocols_ok"] = scan_res.protocols_responded
 
         start_event = SessionEvent(
             session_id=meta.session_id,
@@ -234,7 +280,10 @@ class PollingScheduler:
             event_type=EventType.SESSION_START,
             label=f"Inicio de sesión ({detected.trans_module_name})",
             source=EventSource.SYSTEM,
+            notes=json.dumps(start_notes_dict, ensure_ascii=False) if start_notes_dict else "",
         )
+        for rec in scan_res.all_records:
+            rec.event_id = start_event.event_id
 
         if self.writer is not None:
             self.writer.start_session(meta)
@@ -243,13 +292,15 @@ class PollingScheduler:
         if self._on_event is not None:
             self._on_event(start_event)
 
-        scan_res = await read_transmission_dtcs(
-            self.client,
-            session_id=meta.session_id,
-            trigger=DtcTrigger.SESSION_START,
-            event_id=start_event.event_id,
-            ecus=self._ecu_scan_targets(),
-        )
+        if not detected.pcm_obd_ok and self._on_error is not None:
+            self._on_error(
+                RuntimeError(
+                    "Advertencia: el PCM no respondió en 7E0 ni 7DF "
+                    "(RPM/VSS/TPS podrían quedar vacíos). "
+                    "Verifica llave en contacto o motor encendido."
+                )
+            )
+
         initial_dtcs = scan_res.all_records
         if self.writer is not None:
             if initial_dtcs:
@@ -461,22 +512,29 @@ class PollingScheduler:
         cycle_transport_errors = 0
         last_transport_exc: TransportError | None = None
 
-        # High-frequency signals (every cycle)
+        # High-frequency signals (every cycle, with smart backoff for unsupported signals)
+        cycle_idx = self._metrics.cycles_completed
         for sig_key, tx_hdr in high_plan:
             if not self._priority_queue.empty():
                 await self._drain_priority_requests()
+            if self._should_skip_signal(sig_key, cycle_idx):
+                continue
             try:
                 values[sig_key] = await self.decoder.read_signal(
                     self.client, sig_key, tx_header=tx_hdr
                 )
+                self._signal_fail_counts[sig_key] = 0
+                self._signal_ok_counts[sig_key] = self._signal_ok_counts.get(sig_key, 0) + 1
             except TransportNotConnectedError:
                 raise
             except TransportError as exc:
                 self._metrics.signal_errors += 1
+                self._signal_fail_counts[sig_key] = self._signal_fail_counts.get(sig_key, 0) + 1
                 cycle_transport_errors += 1
                 last_transport_exc = exc
             except (ObdProtocolError, ValueError):
                 self._metrics.signal_errors += 1
+                self._signal_fail_counts[sig_key] = self._signal_fail_counts.get(sig_key, 0) + 1
 
         # Alert if every single high-priority read failed at the transport layer consecutively
         if high_plan and not values and cycle_transport_errors == len(high_plan):
@@ -529,6 +587,13 @@ class PollingScheduler:
         sol_val = values.get("solenoids")
         solenoids_mask = int(round(sol_val)) if sol_val is not None else None
 
+        tss_rpm = values.get("tss")
+        if tss_rpm is None:
+            tss_rpm = values.get("tss_5m5p")
+        oss_rpm = values.get("oss")
+        if tss_rpm is not None and oss_rpm is not None and oss_rpm >= 100.0:
+            extra["tss_oss_ratio"] = round(tss_rpm / oss_rpm, 4)
+
         known_keys = {
             "rpm",
             "vss",
@@ -536,6 +601,7 @@ class PollingScheduler:
             "load",
             "gear_cmd",
             "tss",
+            "tss_5m5p",
             "oss",
             "epc",
             "solenoids",
@@ -545,12 +611,12 @@ class PollingScheduler:
         }
         for k, v in values.items():
             if k not in known_keys:
-                extra[k] = v
+                extra[k] = round(v, 5)
         for k, _hdr in low_plan:
             if k not in known_keys:
                 fresh_val = self._get_fresh_low_value(k, sample_now)
                 if fresh_val is not None:
-                    extra[k] = fresh_val
+                    extra[k] = round(fresh_val, 5)
 
         ts_mono, ts_utc = now_timestamps()
         sample = TelemetrySample(
@@ -565,8 +631,8 @@ class PollingScheduler:
             rpm_vss_ratio=ratio,
             tft_c=tft_c,
             ect_c=ect_c,
-            tss_rpm=values.get("tss"),
-            oss_rpm=values.get("oss"),
+            tss_rpm=tss_rpm,
+            oss_rpm=oss_rpm,
             epc_kpa=values.get("epc"),
             solenoids_mask=solenoids_mask,
             extra_json=json.dumps(extra) if extra else None,

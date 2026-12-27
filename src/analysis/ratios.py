@@ -365,10 +365,35 @@ def analyze_session(
     drop43_list = [a for a in anomalies if a.anomaly_type == "unexpected_drop_4_to_3"]
     all_dtc_codes = sorted({d.code.split("-", 1)[0] for d in dtcs})
 
-    if not anomalies:
+    total_n = len(ordered)
+    rpm_count = sum(1 for s in ordered if s.rpm is not None)
+    vss_count = sum(1 for s in ordered if s.vss_kmh is not None)
+    ratio_count = sum(
+        1 for s in ordered if _sample_ratio(s, vehicle.min_vss_for_ratio_kmh) is not None
+    )
+    parked_gear3_count = sum(
+        1 for s in ordered if s.gear_cmd == 3 and s.vss_kmh is not None and s.vss_kmh < 2.0
+    )
+
+    missing_core_pcm = rpm_count == 0 or vss_count == 0
+    if missing_core_pcm:
         notes.append(
-            "No se detectaron anomalías de patinamiento en 3.ª ni pérdida de 4.ª en esta sesión."
+            f"ADVERTENCIA: Sesión incompleta — sin lecturas válidas de PCM "
+            f"(RPM: {rpm_count}/{total_n}, VSS: {vss_count}/{total_n}). "
+            "No fue posible evaluar relación RPM/VSS ni patinamiento en 3.ª/4.ª."
         )
+    elif not anomalies:
+        if ratio_count == 0:
+            notes.append(
+                "No se detectaron anomalías, pero el vehículo permaneció detenido o por debajo "
+                f"de {vehicle.min_vss_for_ratio_kmh:.0f} km/h durante toda la sesión "
+                "(sin muestras en movimiento para evaluar 3.ª/4.ª)."
+            )
+        else:
+            notes.append(
+                "No se detectaron anomalías de patinamiento en 3.ª ni pérdida de 4.ª "
+                "en esta sesión."
+            )
     else:
         if slip3_list:
             max_slip = max(a.excess_slip_pct for a in slip3_list)
@@ -411,6 +436,13 @@ def analyze_session(
             notes.append(
                 "DTC P0750 presente: verificar resistencia, arnés y válvula del solenoide SSA."
             )
+
+    if parked_gear3_count >= 3:
+        notes.append(
+            f"Nota 4F27E: el DID 2211B3 reportó marcha '3' en {parked_gear3_count} muestra(s) "
+            "con vehículo detenido (VSS < 2 km/h); comportamiento normal en Park/Neutral en "
+            "algunas estrategias Ford 4F27E (ignorado por el detector de patinamiento)."
+        )
 
     return SessionAnalysisResult(
         meta=meta,

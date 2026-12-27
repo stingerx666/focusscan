@@ -206,3 +206,30 @@ def test_unexpected_4_to_3_cruise_drop_vs_normal_kickdown() -> None:
     # High TPS driver kickdown 4->3 -> NOT an anomaly
     res_kickdown = analyze_session(meta, _build_cruise(tps_on_drop=78.0), [], [], cfg.vehicle)
     assert res_kickdown.anomalies == []
+
+
+def test_incomplete_session_without_pcm_warns_instead_of_false_ok() -> None:
+    cfg = load_pid_config()
+    mono0, utc0 = now_timestamps()
+    rows = [
+        TelemetrySample(
+            session_id="no_pcm",
+            ts_mono_ms=mono0 + i * 600,
+            ts_utc_ms=utc0 + i * 600,
+            rpm=None,
+            vss_kmh=None,
+            gear_cmd=3,
+            tft_c=27.0 + i * 0.1,
+        )
+        for i in range(10)
+    ]
+    meta = SessionMeta(
+        session_id="no_pcm",
+        started_at_utc_ms=utc0,
+        started_at_mono_ms=mono0,
+        ecu_trans_address="7E1",
+    )
+    res = analyze_session(meta, rows, [], [], cfg.vehicle)
+    assert res.anomalies == []
+    assert any("Sesión incompleta" in n for n in res.diagnostic_notes)
+    assert not any("No se detectaron anomalías" in n for n in res.diagnostic_notes)

@@ -74,5 +74,12 @@ class SignalDecoder:
     ) -> float:
         """Query an OBD2 PID or Ford DID and decode it to engineering units."""
         sig = self.get_signal(signal_key)
-        payload = await client.request_bytes(sig.command, tx_header=tx_header, timeout=timeout)
+        prefix_bytes = len(bytes.fromhex(sig.response_prefix))
+        expected_frames = 1 if (prefix_bytes + sig.data_bytes) <= 7 else None
+        payload = await client.request_bytes(
+            sig.command,
+            tx_header=tx_header,
+            timeout=timeout,
+            expected_frames=expected_frames,
+        )
         return self.decode_payload(signal_key, payload)

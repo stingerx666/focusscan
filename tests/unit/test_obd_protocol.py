@@ -142,3 +142,51 @@ def test_signal_decoder_prefix_ratio_and_solenoids() -> None:
     assert sol["SSC"] is True
     assert sol["TCC"] is True
     assert sol["SSA"] is False
+
+
+async def test_pcm_functional_7df_fallback_for_focus_mk25() -> None:
+    """Reproduce real 2010 Focus Mk2.5 where physical 7E0 rejects Mode 01/03/07 with 7F xx 11."""
+    from obd.dtc import read_transmission_dtcs
+    from obd.scheduler import PollingScheduler
+
+    cfg = load_pid_config()
+    mock = MockElm327Transport(
+        MockScenarioConfig(
+            trans_ecu="7E1",
+            dtc_protocol="kwp_1800_only",
+            pcm_functional_only=True,
+            manual_clock=True,
+            initial_time_s=18.0,
+        )
+    )
+    async with mock:
+        client = Elm327Client(mock)
+        sched = PollingScheduler(client=client, config=cfg, profile_key="diag_3_4_max_hz")
+        start_res = await sched.prepare_session()
+
+        assert start_res.detected_ecu.pcm_obd_ok is True
+        assert start_res.detected_ecu.pcm_tx == "7DF"
+        assert start_res.detected_ecu.trans_tx == "7E1"
+        assert "PCM:7DF" in start_res.meta.adapter_info
+
+        # Polling must succeed on all PCM (7DF) and TCM (7E1) signals with 1-frame hint
+        sample = await sched.poll_once(force_low_priority=True)
+        assert sample.rpm is not None and sample.rpm > 500
+        assert sample.vss_kmh is not None
+        assert sample.tps_pct is not None
+        assert sample.load_pct is not None
+        assert sample.ect_c is not None
+        assert sample.gear_cmd is not None
+        assert sample.tft_c is not None
+        assert "010C1" in mock.command_history
+        assert "2211B31" in mock.command_history
+
+        # DTC scan must retry Mode 03/07 on 7DF + ATCRA 7E8 for PCM and clear with ATCRA + ATAR
+        dtc_res = await read_transmission_dtcs(client, session_id="s1", trigger="manual_scan")
+        assert "7E0:03(7DF)" in dtc_res.protocols_responded
+        assert "7E0:07(7DF)" in dtc_res.protocols_responded
+        assert "7E0:1800FF00" in dtc_res.protocols_responded
+        assert "7E1:03" in dtc_res.protocols_responded
+        assert "7E1:1800FF00" in dtc_res.protocols_responded
+        assert "ATCRA" in mock.command_history
+        assert "ATAR" in mock.command_history

@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass, field
+from typing import Any
 
 from config import FocusScanConfig
 from obd.elm327 import Elm327Client, ObdProtocolError
 from obd.pids import SignalDecoder
-from transport.base import TransportError
+from transport.base import TransportError, TransportNotConnectedError
 
 
 @dataclass(slots=True)
@@ -22,6 +24,41 @@ class DetectedEcuProfile:
     tft_did: str | None = None
     supported_optional_signals: list[str] = field(default_factory=list)
     tft_tx: str | None = None
+    pcm_obd_ok: bool = True
+
+
+async def _probe_pcm_obd_header(
+    client: Elm327Client,
+    decoder: SignalDecoder,
+    config: FocusScanConfig,
+) -> tuple[str, bool]:
+    """Detect whether PCM answers standard Mode 01 on physical 7E0 or functional 7DF only.
+
+    Some Ford Focus Mk2.5 (2010) PCM calibrations reject Mode 01 on physical 7E0 with
+    7F 01 11 (serviceNotSupported) while responding normally to functional 7DF.
+    """
+    veh = config.vehicle
+    candidates: list[str] = [veh.pcm_tx]
+    if veh.functional_tx not in candidates:
+        candidates.append(veh.functional_tx)
+
+    for tx_addr in candidates:
+        # Try standard PID 010C (RPM) first, then 0100 (supported PIDs bitmap)
+        try:
+            await decoder.read_signal(client, "rpm", tx_header=tx_addr, timeout=1.2)
+            return tx_addr, True
+        except (ObdProtocolError, TransportError, ValueError):
+            pass
+        try:
+            payload = await client.request_bytes(
+                "0100", tx_header=tx_addr, timeout=1.2, expected_frames=1
+            )
+            if payload.startswith(b"\x41\x00"):
+                return tx_addr, True
+        except (ObdProtocolError, TransportError, ValueError):
+            continue
+
+    return veh.pcm_tx, False
 
 
 async def _probe_tft_on_ecu(
@@ -50,9 +87,11 @@ async def autodetect_transmission_ecu(
     decoder: SignalDecoder | None = None,
     probe_optional: bool = False,
 ) -> DetectedEcuProfile:
-    """Probe TCM (7E1/7E9) first, then PCM (7E0/7E8), to locate 4F27E gear & TFT DIDs."""
+    """Probe PCM Mode 01 addressing (7E0 vs 7DF) and TCM (7E1) / PCM (7E0) 4F27E DIDs."""
     dec = decoder or SignalDecoder(config)
     veh = config.vehicle
+
+    pcm_tx, pcm_obd_ok = await _probe_pcm_obd_header(client, dec, config)
 
     candidates = [
         ("TCM", veh.tcm_tx, veh.tcm_rx),
@@ -108,9 +147,13 @@ async def autodetect_transmission_ecu(
         module_name = f"{role_name} ({trans_tx})"
         if tft_tx is not None and tft_tx != trans_tx:
             module_name = f"{role_name} ({trans_tx}) + TFT ({tft_tx})"
+        if pcm_tx != veh.pcm_tx:
+            module_name = f"{module_name} · PCM {pcm_tx}"
+        elif not pcm_obd_ok:
+            module_name = f"{module_name} · PCM sin resp."
 
         return DetectedEcuProfile(
-            pcm_tx=veh.pcm_tx,
+            pcm_tx=pcm_tx,
             pcm_rx=veh.pcm_rx,
             trans_tx=trans_tx,
             trans_rx=trans_rx,
@@ -120,18 +163,25 @@ async def autodetect_transmission_ecu(
             tft_did=tft_did,
             supported_optional_signals=optional_by_ecu.get(trans_tx, []),
             tft_tx=tft_tx,
+            pcm_obd_ok=pcm_obd_ok,
         )
 
     # Fallback when neither TCM nor PCM answers Mode 22 (standard OBD2-only fallback)
+    fallback_label = (
+        f"PCM ({pcm_tx} sin DIDs 4F27E)"
+        if pcm_obd_ok
+        else f"PCM ({pcm_tx} sin respuesta OBD2/4F27E)"
+    )
     return DetectedEcuProfile(
-        pcm_tx=veh.pcm_tx,
+        pcm_tx=pcm_tx,
         pcm_rx=veh.pcm_rx,
         trans_tx=veh.pcm_tx,
         trans_rx=veh.pcm_rx,
-        trans_module_name=f"PCM ({veh.pcm_tx} sin DIDs 4F27E)",
+        trans_module_name=fallback_label,
         gear_cmd_supported=False,
         tft_signal_key=None,
         tft_did=None,
+        pcm_obd_ok=pcm_obd_ok,
     )
 
 
@@ -171,3 +221,100 @@ def group_signals_by_header(
         for key in buckets[hdr]:
             grouped.append((key, hdr))
     return grouped
+
+
+def _extract_ascii(raw: bytes) -> str:
+    """Extract clean printable ASCII characters from ECU identification payloads."""
+    chars = [chr(b) for b in raw if 0x20 <= b <= 0x7E]
+    return "".join(chars).strip()
+
+
+async def read_tcm_hidden_metadata(
+    client: Elm327Client,
+    trans_tx: str = "7E1",
+    trans_rx: str = "7E9",
+) -> dict[str, Any]:
+    """Capture one-time hidden TCM identity & OBD2 counters (0904, 1A80, 011F/30/31/33/42, E2xx).
+
+    Runs strictly read-only at session start and always restores CAN header & RX filter.
+    """
+    previous_header = client.current_tx_header
+    meta: dict[str, Any] = {}
+
+    try:
+        # 1. Mode 09 Cal ID + Mode 01 TCM hidden counters via functional 7DF isolated to trans_rx
+        await client.set_header("7DF", rx_filter=trans_rx, use_rx_filter=True)
+
+        try:
+            cal_bytes = await client.request_bytes("0904", timeout=1.5)
+            if cal_bytes.startswith(b"\x49\x04") and len(cal_bytes) > 3:
+                cal_id = _extract_ascii(cal_bytes[3:])
+                if cal_id:
+                    meta["cal_id"] = cal_id
+        except TransportNotConnectedError:
+            raise
+        except (ObdProtocolError, TransportError, ValueError):
+            pass
+
+        counter_specs: tuple[tuple[str, str, bytes], ...] = (
+            ("runtime_s", "011F", b"\x41\x1f"),
+            ("dist_mil_km", "0121", b"\x41\x21"),
+            ("warmups_since_clear", "0130", b"\x41\x30"),
+            ("dist_since_clear_km", "0131", b"\x41\x31"),
+            ("baro_kpa", "0133", b"\x41\x33"),
+            ("tcm_vpwr_v", "0142", b"\x41\x42"),
+        )
+        for key, cmd_hex, prefix in counter_specs:
+            try:
+                payload = await client.request_bytes(cmd_hex, timeout=0.8, expected_frames=1)
+                if not payload.startswith(prefix):
+                    continue
+                body = payload[len(prefix) :]
+                if not body:
+                    continue
+                val = int.from_bytes(body, "big", signed=False)
+                meta[key] = round(val * 0.001, 3) if key == "tcm_vpwr_v" else val
+            except TransportNotConnectedError:
+                raise
+            except (ObdProtocolError, TransportError, ValueError):
+                continue
+
+        # 2. Physical TCM KWP/Ford identity DIDs (1A80, 22E21A, 22E200, 22E217)
+        await client.set_header(trans_tx, rx_filter=trans_rx, use_rx_filter=True)
+
+        try:
+            kwp_id = await client.request_bytes("1A80", timeout=1.5)
+            if kwp_id.startswith(b"\x5a\x80"):
+                hw_str = _extract_ascii(kwp_id[2:])
+                if hw_str:
+                    meta["kwp_1a80"] = hw_str
+        except TransportNotConnectedError:
+            raise
+        except (ObdProtocolError, TransportError, ValueError):
+            pass
+
+        for key, cmd_hex, prefix in (
+            ("part_prefix", "22E21A", b"\x62\xe2\x1a"),
+            ("cfg_e200", "22E200", b"\x62\xe2\x00"),
+            ("cfg_e217", "22E217", b"\x62\xe2\x17"),
+        ):
+            try:
+                payload = await client.request_bytes(cmd_hex, timeout=0.8, expected_frames=1)
+                if not payload.startswith(prefix):
+                    continue
+                body = payload[len(prefix) :]
+                if key == "part_prefix":
+                    txt = _extract_ascii(body)
+                    if txt:
+                        meta[key] = txt
+                elif body:
+                    meta[key] = body.hex().upper()
+            except TransportNotConnectedError:
+                raise
+            except (ObdProtocolError, TransportError, ValueError):
+                continue
+    finally:
+        with contextlib.suppress(Exception):
+            await client.set_header(previous_header, rx_filter=None, use_rx_filter=True)
+
+    return meta
