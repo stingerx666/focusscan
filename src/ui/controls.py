@@ -122,16 +122,27 @@ class ControlsBar(QFrame):
 
         root.addLayout(top_row)
 
-        # Row 2: Status badges + Giant MARCAR FALLA + SNAPSHOT DTC touch button
+        # Row 2: Hands-free automatic fault-detection status banner + unobtrusive co-pilot marker
         action_row = QHBoxLayout()
         action_row.setSpacing(10)
 
-        self.fault_button = QPushButton("MARCAR FALLA + SNAPSHOT DTC   [ESPACIO / GAMEPAD]")
-        self.fault_button.setObjectName("FaultButton")
-        self.fault_button.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.auto_status_badge = QLabel(
+            "MODO MANOS LIBRES · Detección automática 4F27E lista (no tocar conduciendo)"
+        )
+        self.auto_status_badge.setObjectName("AutoStatusBadge")
+        self.auto_status_badge.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        action_row.addWidget(self.auto_status_badge, stretch=5)
+
+        # Small optional co-pilot / bench manual marker (not intended for solo driver)
+        self.fault_button = QPushButton("Marca (Copiloto)")
+        self.fault_button.setObjectName("CompactButton")
+        self.fault_button.setToolTip(
+            "Uso exclusivo de copiloto o banco de pruebas: "
+            "marca manual + snapshot DTC (en conducción real la detección es 100% automática)"
+        )
         self.fault_button.setEnabled(False)
         self.fault_button.clicked.connect(self.fault_snapshot_requested)
-        action_row.addWidget(self.fault_button, stretch=5)
+        action_row.addWidget(self.fault_button)
 
         # Interactive Mock shortcut to jump straight to 4th-gear loss while testing UI
         self.mock_fault_button = QPushButton("Simular 3.ª/4.ª")
@@ -317,6 +328,34 @@ class ControlsBar(QFrame):
         self.fault_button.setEnabled(recording)
         self.mock_fault_button.setVisible(
             self._connected and self.current_transport_type() == TransportType.MOCK
+        )
+        self.update_auto_monitor_status(recording=recording, auto_faults=0)
+
+    def update_auto_monitor_status(
+        self,
+        recording: bool,
+        auto_faults: int = 0,
+        last_label: str = "",
+    ) -> None:
+        """Update passive hands-free automatic detection banner (no driver interaction needed)."""
+        if not recording:
+            color = COLORS["text_muted"]
+            border = COLORS["border"]
+            text = "MODO MANOS LIBRES · Detección automática 4F27E lista (no tocar conduciendo)"
+        elif auto_faults > 0:
+            color = COLORS["amber"]
+            border = COLORS["amber"]
+            suffix = f" · Última: {last_label}" if last_label else ""
+            text = f"AUTO-DETECCIÓN 4F27E · {auto_faults} evento(s) + Snapshot DTC guardado{suffix}"
+        else:
+            color = COLORS["green"]
+            border = COLORS["green"]
+            text = "MANOS LIBRES ACTIVO · Vigilando 3.ª/4.ª, TSS/OSS, TCC y DTCs automáticamente"
+        self.auto_status_badge.setText(text)
+        self.auto_status_badge.setStyleSheet(
+            f"background-color: {COLORS['surface_alt']}; border: 2px solid {border}; "
+            f"border-radius: 8px; padding: 8px 12px; font-size: 13px; "
+            f"font-weight: 800; color: {color};"
         )
 
     def set_export_enabled(self, enabled: bool) -> None:

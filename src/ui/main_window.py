@@ -19,7 +19,7 @@ from PySide6.QtWidgets import (
 )
 
 from config import FocusScanConfig, ensure_user_dirs
-from models import DtcRecord, EventSource, SessionEvent, SessionMeta, TelemetrySample
+from models import DtcRecord, EventSource, EventType, SessionEvent, SessionMeta, TelemetrySample
 from obd.dtc import TransmissionDtcScanResult
 from obd.ecus import DetectedEcuProfile
 from obd.scheduler import SchedulerMetrics
@@ -62,6 +62,7 @@ class MainWindow(QMainWindow):
         self._active_ecu_label = "ECU: --"
         self._active_tft_did: str | None = None
         self._is_recording = False
+        self._auto_fault_count = 0
         self._export_worker: ParquetExportWorker | None = None
 
         self.setWindowTitle("FocusScan — Diagnóstico y Telemetría 4F27E (Focus Mk2.5)")
@@ -173,6 +174,7 @@ class MainWindow(QMainWindow):
         _initial_dtcs: list[DtcRecord],
     ) -> None:
         self._is_recording = True
+        self._auto_fault_count = 0
         self._active_ecu_label = detected_ecu.trans_module_name
         self._active_tft_did = detected_ecu.tft_did
         self.controls.set_recording_state(True)
@@ -207,6 +209,16 @@ class MainWindow(QMainWindow):
 
     def _on_event_recorded(self, event: SessionEvent) -> None:
         self.telemetry_view.add_event_marker(event)
+        if event.event_type == EventType.AUTO_ANOMALY:
+            self._auto_fault_count += 1
+            self.controls.update_auto_monitor_status(
+                recording=self._is_recording,
+                auto_faults=self._auto_fault_count,
+                last_label=event.label,
+            )
+            self.status_bar.showMessage(
+                f"Detección automática 4F27E: {event.label} ({event.notes})"
+            )
 
     def _on_dtc_snapshot(self, trigger: str, records: list[DtcRecord]) -> None:
         self.telemetry_view.add_dtc_records(trigger, records)

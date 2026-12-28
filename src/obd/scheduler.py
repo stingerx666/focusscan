@@ -30,6 +30,7 @@ from obd.ecus import (
     read_tcm_hidden_metadata,
 )
 from obd.elm327 import AdapterCapabilities, Elm327Client, ObdProtocolError
+from obd.live_detector import LiveFaultDetector
 from obd.pids import SignalDecoder
 from storage.writer import StorageWriter
 from transport.base import TransportError, TransportNotConnectedError
@@ -43,6 +44,7 @@ class SchedulerMetrics:
     avg_cycle_ms: float = 0.0
     signal_errors: int = 0
     fault_snapshots_taken: int = 0
+    auto_fault_count: int = 0
     header_switches: int = 0
 
 
@@ -109,6 +111,12 @@ class PollingScheduler:
         self._signal_ok_counts: dict[str, int] = {}
         self._backoff_threshold: int = 5
         self._backoff_stride: int = 20
+
+        # Hands-free automatic fault detection & lightweight 0101 MIL/DTC watch
+        self._live_detector = LiveFaultDetector(config.vehicle)
+        self._last_dtc_watch_mono: float = 0.0
+        self._dtc_watch_interval_s: float = 15.0
+        self._last_mil_dtc_state: tuple[bool, int] | None = None
 
         self._running = False
         self._stop_event = asyncio.Event()
@@ -228,6 +236,9 @@ class PollingScheduler:
         self._consecutive_transport_error_cycles = 0
         self._signal_fail_counts.clear()
         self._signal_ok_counts.clear()
+        self._live_detector.reset()
+        self._last_dtc_watch_mono = time.monotonic()
+        self._last_mil_dtc_state = None
 
         tcm_meta = await read_tcm_hidden_metadata(
             self.client,
@@ -657,7 +668,85 @@ class PollingScheduler:
         if self._on_sample is not None:
             self._on_sample(sample, self._metrics)
 
+        # Hands-free automatic fault detection + immediate DTC snapshot (no driver input needed)
+        auto_trigger = self._live_detector.evaluate(sample)
+        if auto_trigger is not None:
+            await self._handle_auto_fault(
+                label=auto_trigger.label,
+                notes=auto_trigger.notes,
+                ts_mono_ms=sample.ts_mono_ms,
+                ts_utc_ms=sample.ts_utc_ms,
+                scan_dtcs=auto_trigger.should_scan_dtcs,
+            )
+
+        # Lightweight periodic 0101 MIL/DTC-count watch (1 single CAN frame every ~15 s)
+        watch_now = time.monotonic()
+        if (watch_now - self._last_dtc_watch_mono) >= self._dtc_watch_interval_s:
+            self._last_dtc_watch_mono = watch_now
+            await self._poll_mil_dtc_watch()
+
         return sample
+
+    async def _handle_auto_fault(
+        self,
+        label: str,
+        notes: str,
+        ts_mono_ms: int,
+        ts_utc_ms: int,
+        scan_dtcs: bool = True,
+    ) -> None:
+        assert self._session_meta is not None
+        event = SessionEvent(
+            session_id=self._session_meta.session_id,
+            ts_mono_ms=ts_mono_ms,
+            ts_utc_ms=ts_utc_ms,
+            event_type=EventType.AUTO_ANOMALY,
+            label=label,
+            source=EventSource.AUTO_DETECTOR,
+            notes=notes,
+        )
+        self._metrics.auto_fault_count += 1
+        if self.writer is not None and self.writer.is_running:
+            self.writer.enqueue_event(event)
+            self.writer.flush(timeout=3.0)
+        if self._on_event is not None:
+            self._on_event(event)
+        if scan_dtcs:
+            with contextlib.suppress(ObdProtocolError, TransportError):
+                await self._execute_dtc_scan(trigger=DtcTrigger.AUTO_ANOMALY, event=event)
+
+    async def _poll_mil_dtc_watch(self) -> None:
+        """Check Mode 0101 MIL/DTC-count byte; trigger full DTC scan if a new code appears."""
+        if self._detected_ecu is None or not self._detected_ecu.pcm_obd_ok:
+            return
+        try:
+            payload = await self.client.request_bytes(
+                "0101",
+                tx_header=self._detected_ecu.pcm_tx,
+                timeout=0.6,
+                expected_frames=1,
+            )
+            if not payload.startswith(b"\x41\x01") or len(payload) < 3:
+                return
+            status_byte = payload[2]
+            mil_on = bool(status_byte & 0x80)
+            dtc_count = status_byte & 0x7F
+            state = (mil_on, dtc_count)
+            prev = self._last_mil_dtc_state
+            self._last_mil_dtc_state = state
+            if prev is not None and (dtc_count > prev[1] or (mil_on and not prev[0])):
+                ts_mono, ts_utc = now_timestamps()
+                await self._handle_auto_fault(
+                    label=f"Auto: Nuevo DTC/MIL detectado ({dtc_count} código(s))",
+                    notes=f"0101 MIL={'ON' if mil_on else 'OFF'}, count={dtc_count}",
+                    ts_mono_ms=ts_mono,
+                    ts_utc_ms=ts_utc,
+                    scan_dtcs=True,
+                )
+        except TransportNotConnectedError:
+            raise
+        except (ObdProtocolError, TransportError, ValueError):
+            return
 
     async def _polling_loop(self) -> None:
         try:

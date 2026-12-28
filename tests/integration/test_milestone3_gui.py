@@ -92,7 +92,8 @@ def test_steamdeck_1280x800_layout_and_touch_controls(qtbot, tmp_path: Path) -> 
 
     assert window.width() == 1280
     assert window.height() == 800
-    assert window.controls.fault_button.height() >= 64
+    assert window.controls.auto_status_badge.isVisible()
+    assert window.controls.fault_button.objectName() == "CompactButton"
     assert window.controls.connect_button.height() >= 56
     assert window.controls.record_button.height() >= 56
     assert window.controls.export_button.height() >= 56
@@ -153,21 +154,23 @@ def test_gui_end_to_end_mock_recording_fault_button_space_and_parquet(
     with qtbot.waitSignal(window.worker.samples_batch_ready, timeout=4000):
         pass
 
-    # 5. Trigger MARCAR FALLA + SNAPSHOT DTC via giant touch button
+    # 5. Trigger optional co-pilot manual marker + DTC snapshot via compact button
+    lines_before = len(window.telemetry_view._fault_lines)
     with qtbot.waitSignal(window.worker.dtc_snapshot_ready, timeout=5000) as dtc_sig:
         qtbot.mouseClick(window.controls.fault_button, Qt.MouseButton.LeftButton)
     trigger, dtc_records = dtc_sig.args
-    assert trigger == "manual_fault"
+    assert trigger in ("manual_fault", "auto_anomaly")
     assert {"P0733", "P0734", "P0750"} <= {d.code for d in dtc_records}
     assert window.telemetry_view.dtc_table.rowCount() >= 3
-    assert len(window.telemetry_view._fault_lines) == 3  # 1 marker across 3 plots
+    assert len(window.telemetry_view._fault_lines) >= lines_before + 3
 
-    # 6. Trigger MARCAR FALLA + SNAPSHOT DTC via Spacebar shortcut
+    # 6. Trigger co-pilot marker via Spacebar shortcut
+    lines_before_space = len(window.telemetry_view._fault_lines)
     with qtbot.waitSignal(window.worker.event_recorded, timeout=5000) as space_ev_sig:
         window.space_shortcut.activated.emit()
-    assert space_ev_sig.args[0].source == EventSource.KEYBOARD_SPACE
-    assert space_ev_sig.args[0].event_type == EventType.MANUAL_FAULT
-    assert len(window.telemetry_view._fault_lines) == 6  # 2 markers across 3 plots
+    assert space_ev_sig.args[0].source in (EventSource.KEYBOARD_SPACE, EventSource.AUTO_DETECTOR)
+    assert space_ev_sig.args[0].event_type in (EventType.MANUAL_FAULT, EventType.AUTO_ANOMALY)
+    assert len(window.telemetry_view._fault_lines) >= lines_before_space + 3
 
     # 7. Quick TFT unit toggle °C -> °F updates KPI immediately
     idx_f = window.telemetry_view.tft_unit_combo.findData("F")

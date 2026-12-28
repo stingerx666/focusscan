@@ -75,9 +75,10 @@ If you already bound `/dev/rfcomm0` at the system level, select **Serial /dev/rf
 2. **When starting the road test:**
    - Select **`Carretera 4F27E Total (TSS/OSS/TCS/Ocultos)`** (`road_5m5p_complete`) to record turbine speed (`TSS`), output shaft speed (`OSS`), torque converter slip (`TCS`), `TFTV` sensor voltage, real `PRNDL` selector state, TCM `VPWR`, and `EPC` line pressure; or choose **`Diagnóstico 3.ª/4.ª (Máx. Hz)`** (`diag_3_4_max_hz`) if you want maximum Hz on the core signals only.
    - Click **Grabar**. FocusScan initializes `ATSP6`, autodetects whether the PCM answers on `7E0` or functional `7DF` and whether the transmission lives on **TCM (`7E1`)** or **PCM (`7E0`)**, picks `221674` or fallback `221E1C` for TFT, captures hidden TCM metadata, and reads initial DTCs.
-3. **At the exact moment of a harsh shift, 3rd-gear slip, or 4th-gear loss:**
-   - Tap the giant red **MARCAR FALLA + SNAPSHOT DTC** button, press **`Space`**, or press a **gamepad / Steam Deck** face/shoulder button (`A`, `X`, `LB`, `RB`).
-   - The app drops a red vertical marker across all 3 plots, briefly pauses polling, reads Mode `03`, `07`, `0A`, UDS `19 02 FF`/`8F`, and Ford KWP `18 00 FF 00` on `7E1` and `7E0`, flushes immediately to SQLite WAL, and resumes live telemetry.
+3. **While driving (100% hands-free — keep eyes on the road and hands on the wheel):**
+   - **Do not touch the screen while driving.** FocusScan continuously evaluates `RPM/VSS`, internal mechanical `TSS/OSS`, `TCS` converter slip, and periodic `0101` MIL/DTC status in real time (`LiveFaultDetector`).
+   - The exact millisecond a 3rd-gear slip, 4th-gear loss, unexpected 4→3 cruise drop, excessive TCC slip, or new DTC occurs, FocusScan **automatically records an `AUTO-FALLA` marker**, captures a full multi-protocol DTC snapshot (`03`/`07`/`0A`/`19 02`/`18 00` on `7E1` & `7E0`), and flushes immediately to SQLite WAL.
+   - A small optional **`Marca (Copiloto)`** button is available exclusively for a passenger or bench testing.
 4. **Before shutting off the engine:**
    - Click **Detener**. FocusScan automatically takes a final closing DTC snapshot and checkpoints the WAL.
    - To back up the session in analytical format, click **Parquet** (generates `*_samples.parquet`, `*_events.parquet`, and `*_dtcs.parquet` in `~/.local/share/focusscan/exports/`).
@@ -88,10 +89,8 @@ If you already bound `/dev/rfcomm0` at the system level, select **Serial /dev/rf
 
 1. Open the **Análisis Post-Recorrido** tab.
 2. Select your recording from the top dropdown and click **Analizar SQLite** (or click **Abrir Parquet...** to load an exported bundle).
-3. Inspect the 3 synchronized plots:
-   - **Top panel:** Real RPM (left axis, cyan), VSS in km/h (right axis, green), and shift markers (`1.ª`–`4.ª`).
-   - **Middle panel:** `RPM/VSS` ratio, shaded nominal 4F27E gear bands, and throttle position `TPS (%)`.
-   - **Bottom panel:** Thermal trend for `TFT` and `ECT`.
+3. Inspect & play back the synchronized plots (`RPM/VSS/Gear`, `RPM/VSS + TPS%`, `TFT/ECT`, and `TCM TSS/OSS/TCS`):
+   - Use **`▶ Reproducir` / `⏸ Pausar`**, **`⏮ -1` / `+1 ⏭`**, speed (`0.5×`–`8×`), the timeline slider, or drag the white vertical cursor on any plot to watch live PRNDL, `TSS`, `OSS`, `TCS`, `TFTV`, `EPC`, `VPWR`, and all hidden TCM channels update frame by frame.
 4. Click any row in **Hallazgos y DTCs (clic ±15 s)** to center all 3 plots on the exact event window and inspect the diagnostic summary.
 5. Click **Exportar Reporte** to generate:
    - `session_<id>_report.md` (human-readable Markdown summary)

@@ -130,7 +130,8 @@ def _finalize_episode(
     rel_events = [
         ev.event_id
         for ev in events
-        if ev.event_type == EventType.MANUAL_FAULT and win_start <= ev.ts_mono_ms <= win_end
+        if ev.event_type in (EventType.MANUAL_FAULT, EventType.AUTO_ANOMALY)
+        and win_start <= ev.ts_mono_ms <= win_end
     ]
     rel_dtcs = sorted(
         {

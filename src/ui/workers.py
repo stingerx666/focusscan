@@ -148,6 +148,7 @@ class AcquisitionWorker(QThread):
                 avg_cycle_ms=metrics.avg_cycle_ms,
                 signal_errors=metrics.signal_errors,
                 fault_snapshots_taken=metrics.fault_snapshots_taken,
+                auto_fault_count=metrics.auto_fault_count,
                 header_switches=metrics.header_switches,
             )
 

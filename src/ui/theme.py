@@ -118,22 +118,14 @@ QPushButton#RecordActiveButton {{
     color: #FFFFFF;
 }}
 
-QPushButton#FaultButton {{
-    background-color: {COLORS["red"]};
-    border: 3px solid #FCA5A5;
-    color: #FFFFFF;
-    min-height: 68px;
-    font-size: 18px;
-    font-weight: 900;
-    letter-spacing: 0.8px;
-}}
-
-QPushButton#FaultButton:hover {{
-    background-color: {COLORS["red_hover"]};
-}}
-
-QPushButton#FaultButton:pressed {{
-    background-color: {COLORS["red_pressed"]};
+QLabel#AutoStatusBadge {{
+    background-color: {COLORS["surface_alt"]};
+    border: 2px solid {COLORS["border"]};
+    border-radius: 8px;
+    padding: 8px 12px;
+    font-size: 13px;
+    font-weight: 800;
+    color: {COLORS["text_muted"]};
 }}
 
 QPushButton#CompactButton {{

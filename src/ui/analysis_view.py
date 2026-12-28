@@ -901,21 +901,30 @@ class AnalysisView(QWidget):
                 full_detail=anom.summary,
             )
 
-        # Overlay manual fault events (bright red vertical dashed lines)
+        # Overlay manual & automatic fault events (vertical dashed lines)
         for ev in analysis.events:
-            if ev.event_type != EventType.MANUAL_FAULT:
+            if ev.event_type not in (EventType.MANUAL_FAULT, EventType.AUTO_ANOMALY):
                 continue
             ev_s = max(0.0, (ev.ts_mono_ms - t0) / 1000.0)
-            pen = pg.mkPen(COLORS["red"], width=2, style=Qt.PenStyle.DashLine)
+            is_auto = ev.event_type == EventType.AUTO_ANOMALY
+            line_color = COLORS["amber"] if is_auto else COLORS["red"]
+            pen = pg.mkPen(line_color, width=2, style=Qt.PenStyle.DashLine)
             for plot in overlay_plots:
                 self._add_overlay(plot, pg.InfiniteLine(pos=ev_s, angle=90, pen=pen))
+            kind_txt = "AUTO-FALLA" if is_auto else "EVENTO"
+            detail_txt = (
+                f"Detección automática en t={ev_s:.1f}s: {ev.label}"
+                + (f" ({ev.notes})" if ev.notes else "")
+                if is_auto
+                else f"Marcador manual ({ev.source}) en t={ev_s:.1f}s: {ev.label}"
+            )
             self._append_finding_row(
-                kind="EVENTO",
+                kind=kind_txt,
                 time_s=ev_s,
                 detail=ev.label,
                 extra=ev.source,
-                color=COLORS["amber"],
-                full_detail=f"Marcador manual ({ev.source}) en t={ev_s:.1f}s: {ev.label}",
+                color=line_color,
+                full_detail=detail_txt,
             )
 
         # Overlay DTC snapshots (amber dotted lines) & add unique rows

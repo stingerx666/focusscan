@@ -43,6 +43,9 @@ def build_report_dict(analysis: SessionAnalysisResult) -> dict[str, Any]:
             "manual_event_count": sum(
                 1 for e in analysis.events if e.event_type == EventType.MANUAL_FAULT
             ),
+            "auto_event_count": sum(
+                1 for e in analysis.events if e.event_type == EventType.AUTO_ANOMALY
+            ),
             "dtc_count": len(analysis.dtcs),
         },
         "gear_bands": {str(g): asdict(b) for g, b in analysis.bands.items()},
@@ -126,7 +129,9 @@ def export_fault_windows_parquet(
     """Export samples within ±window_s of anomalies or manual faults to Parquet (no CSV)."""
     centers_ms: list[int] = [a.peak_mono_ms for a in analysis.anomalies]
     centers_ms.extend(
-        e.ts_mono_ms for e in analysis.events if e.event_type == EventType.MANUAL_FAULT
+        e.ts_mono_ms
+        for e in analysis.events
+        if e.event_type in (EventType.MANUAL_FAULT, EventType.AUTO_ANOMALY)
     )
     if not centers_ms or not samples:
         return None, 0

@@ -42,6 +42,7 @@ class EventType(StrEnum):
 
 class EventSource(StrEnum):
     SYSTEM = "system"
+    AUTO_DETECTOR = "auto_detector"
     TOUCH = "touch"
     KEYBOARD_SPACE = "keyboard_space"
     GAMEPAD = "gamepad"
@@ -50,6 +51,7 @@ class EventSource(StrEnum):
 
 class DtcTrigger(StrEnum):
     SESSION_START = "session_start"
+    AUTO_ANOMALY = "auto_anomaly"
     MANUAL_FAULT = "manual_fault"
     SESSION_END = "session_end"
     MANUAL_SCAN = "manual_scan"

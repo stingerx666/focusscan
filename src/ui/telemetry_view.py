@@ -454,8 +454,8 @@ class TelemetryView(QWidget):
             self.plot_rpm_vss._sync_vss_viewbox()
 
     def add_event_marker(self, event: SessionEvent) -> None:
-        """Draw synchronized vertical marker on all plots when driver marks a fault."""
-        if event.event_type != EventType.MANUAL_FAULT:
+        """Draw synchronized vertical marker on all plots on automatic or co-pilot fault events."""
+        if event.event_type not in (EventType.MANUAL_FAULT, EventType.AUTO_ANOMALY):
             return
         self._event_count += 1
         t_s = self.buffer.relative_time_s(event.ts_mono_ms)
